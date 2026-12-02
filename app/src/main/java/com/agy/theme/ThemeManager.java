@@ -40,6 +40,14 @@ public final class ThemeManager {
         controller.onVisualThemeChanged(visual);
     }
 
+    public void setThemeVariant(String variant) {
+        controller.setVariant(variant);
+    }
+
+    public String getThemeVariant() {
+        return controller.variant();
+    }
+
     /** Effective theme as a "light"/"dark" string (system mode is resolved). */
     public String getTheme() {
         return controller.getTheme();
@@ -67,7 +75,7 @@ public final class ThemeManager {
 
     public void applyToActivity(Activity activity) {
         if (activity != null) {
-            ActivityPainter.apply(activity, controller.isDark());
+            ActivityPainter.apply(activity, controller.isDark(), controller.getBackgroundColor());
         }
     }
 

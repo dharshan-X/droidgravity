@@ -32,16 +32,21 @@ public final class CoreEnvironment {
         env.put("PATH", bin.getAbsolutePath()
                 + (inheritedPath == null || inheritedPath.isEmpty() ? "" : ":" + inheritedPath));
         // The core's PTY spawner uses $SHELL (or falls back to /bin/bash, which
-        // does not exist on Android). Prefer the prefix bash, then the bridge in
-        // runtime/bin, then Android's own sh.
+        // does not exist on Android). Prefer runtime/bin/bash bridge so Bionic
+        // tools inherit LD_PRELOAD (libtermux-exec + libagy_sandbox), PATH, and
+        // sandbox routing, then fallback to prefix bash and Android's sh.
         File prefix = new File(files, com.agy.install.EnvPaths.PREFIX_DIR);
+        env.put("PREFIX", prefix.getAbsolutePath());
+        env.put("TERMUX__PREFIX", prefix.getAbsolutePath());
+        env.put("TERMUX__ROOTFS", "/");
+        env.put("TERMUX_APP__DATA_DIR", files.getAbsolutePath());
         env.put("OPENSSL_CONF", new File(prefix, "etc/tls/openssl.cnf").getAbsolutePath());
         File prefixBash = new File(prefix, com.agy.install.EnvPaths.BASH_REL);
         File runtimeBash = new File(bin, "bash");
-        if (prefixBash.isFile() && prefixBash.canExecute()) {
-            env.put("SHELL", prefixBash.getAbsolutePath());
-        } else if (runtimeBash.isFile() && runtimeBash.canExecute()) {
+        if (runtimeBash.isFile() && runtimeBash.canExecute()) {
             env.put("SHELL", runtimeBash.getAbsolutePath());
+        } else if (prefixBash.isFile() && prefixBash.canExecute()) {
+            env.put("SHELL", prefixBash.getAbsolutePath());
         } else {
             env.put("SHELL", "/system/bin/sh");
         }
@@ -51,6 +56,10 @@ public final class CoreEnvironment {
         File terminfo = new File(prefix, "share/terminfo");
         if (terminfo.isDirectory()) {
             env.put("TERMINFO", terminfo.getAbsolutePath());
+        }
+        File inputrc = new File(prefix, "etc/inputrc");
+        if (inputrc.isFile()) {
+            env.put("INPUTRC", inputrc.getAbsolutePath());
         }
         env.put("LANG", "C.UTF-8");
         env.put("LC_ALL", "C.UTF-8");

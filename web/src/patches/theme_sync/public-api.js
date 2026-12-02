@@ -4,11 +4,13 @@
 window.__agThemeSync = {
   __installed: true,
   getTheme: resolveTheme,
+  setHalloween: setHalloween,
   sync: notify,
   probe: function () {
     return {
       installed: state.installed,
       theme: resolveTheme(),
+      halloween: detectHalloweenFlag(),
       last: state.last,
       notifications: state.notifications,
       hostTheme: hostTheme,

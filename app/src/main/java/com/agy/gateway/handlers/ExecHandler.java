@@ -39,6 +39,7 @@ public final class ExecHandler {
         String source = payload.optString("source", "agent");
         long timeoutMs = payload.optLong("timeout_ms", 30000);
         boolean useRish = payload.optBoolean("rish", false);
+        boolean unsandboxed = payload.optBoolean("unsandboxed", false);
         String cwdPath = payload.optString("cwd", context.getFilesDir().getAbsolutePath());
 
         String cmdId = "cmd_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 4);
@@ -65,11 +66,43 @@ public final class ExecHandler {
         StringBuilder stdoutBuf = new StringBuilder();
         StringBuilder stderrBuf = new StringBuilder();
         String status = "ERROR";
+        boolean sandboxed = false;
+        int sandboxTier = 0;
 
         try {
+            String home = context.getFilesDir().getAbsolutePath();
+            File agySandbox = new File(home, "usr/bin/agy-sandbox");
+            File prefixPython = new File(home, "usr/bin/python3");
+            File prefixBash = new File(home, "usr/bin/bash");
+            String shellExe = (prefixBash.isFile() && prefixBash.canExecute())
+                    ? prefixBash.getAbsolutePath() : "/system/bin/sh";
+
             ProcessBuilder pb;
             if (useRish) {
                 pb = new ProcessBuilder(resolveRishPath(), "-c", cmd);
+            } else if (!unsandboxed && agySandbox.isFile() && agySandbox.canExecute()) {
+                sandboxed = true;
+                sandboxTier = com.agy.ui.webview.SandboxPrefs.isStrictProot(context) ? 2 : 1;
+                if (prefixPython.isFile() && prefixPython.canExecute()) {
+                    pb = new ProcessBuilder(
+                            prefixPython.getAbsolutePath(),
+                            agySandbox.getAbsolutePath(),
+                            "--tier", String.valueOf(sandboxTier),
+                            "--source", "gateway:" + source,
+                            "--workspace", cwdPath,
+                            "--",
+                            shellExe, "-c", cmd
+                    );
+                } else {
+                    pb = new ProcessBuilder(
+                            agySandbox.getAbsolutePath(),
+                            "--tier", String.valueOf(sandboxTier),
+                            "--source", "gateway:" + source,
+                            "--workspace", cwdPath,
+                            "--",
+                            shellExe, "-c", cmd
+                    );
+                }
             } else {
                 pb = new ProcessBuilder("/system/bin/sh", "-c", cmd);
             }
@@ -79,11 +112,16 @@ public final class ExecHandler {
                 pb.directory(cwd);
             }
 
-            String home = context.getFilesDir().getAbsolutePath();
             pb.environment().put("HOME", home);
+            pb.environment().put("PREFIX", home + "/usr");
+            pb.environment().put("TERMUX__PREFIX", home + "/usr");
             pb.environment().put("PATH", home + "/usr/bin:" + home + "/runtime/bin:/system/bin:" + System.getenv("PATH"));
             pb.environment().put("RISH_APPLICATION_ID", context.getPackageName());
-            pb.environment().remove("LD_LIBRARY_PATH");
+            if (useRish || !sandboxed) {
+                pb.environment().remove("LD_LIBRARY_PATH");
+            } else {
+                pb.environment().put("LD_LIBRARY_PATH", home + "/usr/lib");
+            }
 
             Process proc = pb.start();
 
@@ -133,6 +171,8 @@ public final class ExecHandler {
         JSONObject resp = record.toJson();
         try {
             resp.put("ok", "SUCCESS".equals(status));
+            resp.put("sandboxed", sandboxed);
+            resp.put("sandbox_tier", sandboxTier);
         } catch (Exception ignored) {}
         return resp;
     }

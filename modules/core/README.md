@@ -60,7 +60,7 @@ modules/core/
 │   └── *.pbtxt                 # Начальные protobuf-состояния онбординга
 ├── shims/                      # Системные и браузерные заглушки
 │   ├── browser/                # xdg-open, браузерные делегаторы и chrome_devtools_mcp.py (CDP MCP-сервер)
-│   ├── privilege/              # rish.sh (интерфейс к Shizuku ADB-оболочке)
+│   ├── privilege/              # rish.sh (интерфейс к Shizuku ADB-оболочке; блокируется внутри AGY_SANDBOX_ACTIVE=1)
 │   └── system/                 # agy_node.sh, open_helper.sh, xdg_open.sh
 └── tests/                      # Модульные тесты
     ├── test_extractor.py       # Тесты распаковки и archive_detector

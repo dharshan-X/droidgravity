@@ -77,7 +77,7 @@ modules/env/
 │   └── runner.py                # Телеметрический движок выполнения команд
 ├── cli/
 │   ├── agy_system.py            # CLI-контроллер Android Gateway (notify, open, wakelock)
-│   └── agy_logs.py              # CLI-инспектор логов, истории команд и сбоев
+│   └── agy_logs.py              # CLI-инспектор логов, истории команд, сбоев и sandbox-аудита (`agy-logs sandbox`)
 └── tests/
     ├── run_all.sh               # Главный скрипт синтаксической и модульной проверки
     ├── test_context.py          # Тесты резолвера путей и сборки env

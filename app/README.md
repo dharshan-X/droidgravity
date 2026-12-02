@@ -22,8 +22,8 @@ graph TD
 
     subgraph Bridge_Layer ["Bridge & Security"]
         MA --> AB["AndroidBridge (JavascriptInterface 'Android')"]
-        AB --> UB["UiBridge (onUiReady, fatal errors, desktop mode)"]
-        AB --> TB["ThemeBridge (Синхронизация тем)"]
+        AB --> UB["UiBridge (onUiReady, fatal errors, desktop mode, sandbox)"]
+        AB --> TB["ThemeBridge (Синхронизация тем и варианта Halloween)"]
         AB --> EB["EngineBridge (Статус и параметры ядра)"]
         AB --> ECJ["EngineConfigJson (Сериализация конфигурации)"]
     end
@@ -46,7 +46,7 @@ graph TD
         GD --> PH["PowerHandler (Управление частичными WakeLock)"]
         GD --> CH["ClipboardHandler (Чтение/запись системного буфера)"]
         GD --> DH["DeviceHandler (Батарея, сеть, вибро, тосты)"]
-        GD --> EH["ExecHandler (Локальное выполнение команд и rish)"]
+        GD --> EH["ExecHandler (agy-sandbox Tier 1/2 и rish)"]
     end
 
     subgraph Platform_Layer ["Интеграция с Android"]
@@ -125,23 +125,29 @@ graph TD
 | `system_info` | `DeviceHandler` | Сбор телеметрии: уровень заряда батареи, статус зарядки, тип сети, свободная память и диск. |
 | `vibrate` | `DeviceHandler` | Тактильный отклик (Haptic Feedback) заданной длительности. |
 | `toast` | `DeviceHandler` | Отображение нативных всплывающих сообщений (Toast). |
-| `exec` | `ExecHandler` | Выполнение команд в шелле (`/system/bin/sh` или повышенный `rish` через Shizuku) с таймаутом и захватом потоков. |
+| `exec` | `ExecHandler` | Выполнение команд в изолированной среде `agy-sandbox` (Tier 1 `LD_PRELOAD` / Tier 2 `proot` через `SandboxPrefs`) или в повышенном `rish` через Shizuku (исключая вложенную песочницу) с таймаутом и захватом потоков. |
+| `sandbox_audit` | `GatewayDispatcher` | Получение состояния строгой песочницы (`SandboxPrefs`) и последних событий из `logs/sandbox.jsonl`. |
+| `sandbox_config` | `GatewayDispatcher` | Чтение и переключение режима Strict Sandbox (`proot`) с синхронизацией `.gemini/antigravity-app/sandbox.json`. |
 | `cdp_info` | `AgentBrowserManager` | Получение статуса CDP-прокси, активного порта и списка изолированных вкладок браузера агента. |
 | `cdp_tab` | `AgentBrowserManager` | Управление вкладками браузера агента (`list`, `new`, `close`, `activate`, `show`, `hide`, `navigate`, `dialog`). |
 | `/gateway/status` | `SystemGatewayServer` | Проверка состояния шлюза (health check). |
 | `/gateway/logs` | `SystemGatewayServer` | Чтение последних строк системного лога из кольцевого буфера памяти. |
 | `/gateway/commands` | `SystemGatewayServer` | История выполненных шлюзом команд и их статусов. |
+| `/gateway/sandbox` | `SystemGatewayServer` | Аудит песочницы и сводка последних заблокированных/разрешенных обращений (`logs/sandbox.jsonl`). |
 | `/gateway/crash` | `SystemGatewayServer` | Диагностический снимок последнего падения ядра. |
 
 ### 2.4. Безопасность и JavaScript Bridge (`com.agy.bridge`)
 
 Класс `AndroidBridge` предоставляет минимальный, жестко изолированный интерфейс для фронтенда (`@JavascriptInterface`).
 
-- **Защита от сторонних фреймов:** Опасные операции (`onUiReady`, `onUiError`, `saveBlob`) требуют передачи криптографического токена `blobBridgeToken`, известного только доверенному верхнеуровневому документу. Сравнение токенов производится через `MessageDigest.isEqual` во избежание timing-атак.
+- **Защита от сторонних фреймов:** Чувствительные операции (`onUiReady`, `onUiError`, `saveBlob`, `readClipboard`, `writeClipboard`) требуют передачи криптографического токена `blobBridgeToken`, известного только доверенному верхнеуровневому документу. Сравнение токенов производится через `MessageDigest.isEqual` во избежание timing-атак.
+- **Управление песочницей (`SandboxPrefs`):** `AndroidBridge` экспортирует `isStrictSandbox`, `setStrictSandbox` и `getSandboxStatus` для переключателя `"Strict Sandbox (proot)"` в настройках Web UI и синхронизации состояния между WebView и native-утилитой `agy-sandbox`.
 - **Изоляция:** Из интерфейса `AndroidBridge` исключен доступ к выполнению шелла, отправке произвольных нотификаций и прямому доступу к Shizuku. Все привилегированные операции вынесены в локальный шлюз `SystemGatewayServer`.
 
-### 2.5. Динамические иконки и темы (`com.agy.theme`)
+### 2.5. Темы, вариант Halloween и динамические иконки (`com.agy.theme`)
 
+- **Хэллоуин-тема и цветовая синхронизация (`ThemeColors`, `ThemePrefs`, `ThemeController`, `ActivityPainter`):**
+  Поверх базовых режимов `system` / `dark` / `light` поддерживается вариант тёмной темы `"halloween"` (`ThemePrefs` `theme_variant_v1`), окрашивающий статус-бар, панель навигации, окно, WebView и сплэш-экран в глубокий сливово-обсидиановый цвет `#120d1a` (`COLOR_HALLOWEEN`) со светлой костяной типографикой `#f4ede4`. Переключение доступно через JS-мост (`setThemeVariant` / `getThemeVariant`) и пробрасывается при старте через `window.__AG_THEME_VARIANT__`.
 - **Архитектурный паттерн Duolingo-style Launcher:**
   Вместо `activity-alias` в манифесте объявлены два реальных Activity:
   - `LauncherDarkActivity extends MainActivity` (тема `@style/SplashThemeDark`)

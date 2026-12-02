@@ -21,8 +21,10 @@ public final class GatewayDispatcher {
     private final ExecHandler execHandler;
 
     private final com.agy.browser.AgentBrowserManager agentBrowserManager;
+    private final Context appContext;
 
     public GatewayDispatcher(Context context, LogRingBuffer logBuffer) {
+        this.appContext = context.getApplicationContext();
         this.notificationHandler = new NotificationHandler(context);
         this.browserHandler = new BrowserHandler(context);
         this.powerHandler = new PowerHandler(context);
@@ -94,6 +96,10 @@ public final class GatewayDispatcher {
                     crashResp.put("crash", latest != null ? latest : JSONObject.NULL);
                 } catch (Exception ignored) {}
                 return crashResp;
+            case "sandbox_audit":
+                return getSandboxAuditJson(payload.optInt("tail", 50));
+            case "sandbox_config":
+                return handleSandboxConfig(payload);
             default:
                 JSONObject err = new JSONObject();
                 try {
@@ -106,6 +112,61 @@ public final class GatewayDispatcher {
 
     public com.agy.log.CommandHistory getCommandHistory() {
         return commandHistory;
+    }
+
+    public JSONObject getSandboxAuditJson(int tail) {
+        JSONObject resp = new JSONObject();
+        org.json.JSONArray arr = new org.json.JSONArray();
+        try {
+            java.io.File logFile = new java.io.File(appContext.getFilesDir(), "logs/sandbox.jsonl");
+            if (logFile.isFile()) {
+                java.util.List<String> lines = new java.util.ArrayList<>();
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(new java.io.FileInputStream(logFile), java.nio.charset.StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        String trimmed = line.trim();
+                        if (!trimmed.isEmpty()) {
+                            lines.add(trimmed);
+                        }
+                    }
+                }
+                int start = Math.max(0, lines.size() - Math.max(1, tail));
+                for (int i = start; i < lines.size(); i++) {
+                    try {
+                        arr.put(new JSONObject(lines.get(i)));
+                    } catch (Exception ignored) {}
+                }
+            }
+            java.io.File cfgFile = com.agy.ui.webview.SandboxPrefs.getConfigFile(appContext);
+            resp.put("ok", true);
+            resp.put("events", arr);
+            resp.put("config", com.agy.ui.webview.SandboxPrefs.readConfigJson(cfgFile));
+        } catch (Exception e) {
+            try {
+                resp.put("ok", false);
+                resp.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return resp;
+    }
+
+    private JSONObject handleSandboxConfig(JSONObject payload) {
+        JSONObject resp = new JSONObject();
+        try {
+            if (payload.has("strict_proot")) {
+                com.agy.ui.webview.SandboxPrefs.setStrictProot(appContext, payload.optBoolean("strict_proot", false));
+            }
+            java.io.File cfgFile = com.agy.ui.webview.SandboxPrefs.getConfigFile(appContext);
+            resp.put("ok", true);
+            resp.put("config", com.agy.ui.webview.SandboxPrefs.readConfigJson(cfgFile));
+        } catch (Exception e) {
+            try {
+                resp.put("ok", false);
+                resp.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return resp;
     }
 
     public void releaseResources() {

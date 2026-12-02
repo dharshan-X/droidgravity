@@ -1,0 +1,65 @@
+#!/data/user/0/com.agy/files/usr/bin/bash
+# agy-run - Execute scripts on noexec-mounted storage (/storage/emulated/0) via their interpreter.
+set -e
+
+if [ "$#" -lt 1 ]; then
+  echo "Usage: agy-run <script-path> [args...]" >&2
+  exit 2
+fi
+
+SCRIPT="$1"
+shift
+
+if [ ! -f "$SCRIPT" ]; then
+  echo "agy-run: file not found: $SCRIPT" >&2
+  exit 127
+fi
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+PREFIX="${PREFIX:-$(cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd)}"
+
+FIRST_LINE=""
+IFS= read -r FIRST_LINE < "$SCRIPT" || true
+
+INTERP=""
+INTERP_ARGS=""
+
+case "$FIRST_LINE" in
+  '#!'*)
+    SHEBANG="${FIRST_LINE#\#!}"
+    SHEBANG="${SHEBANG#"${SHEBANG%%[![:space:]]*}"}"
+    read -r CMD_PART ARG_PART _REST <<< "$SHEBANG"
+    BASE_CMD="${CMD_PART##*/}"
+    if [ "$BASE_CMD" = "env" ] && [ -n "${ARG_PART:-}" ]; then
+      BASE_CMD="${ARG_PART##*/}"
+    fi
+    case "$BASE_CMD" in
+      python|python3|python3.*) INTERP="$PREFIX/bin/python3" ;;
+      node|nodejs) INTERP="$PREFIX/bin/node" ;;
+      bash) INTERP="$PREFIX/bin/bash" ;;
+      sh|dash|ash) INTERP="$PREFIX/bin/sh" ;;
+      *)
+        if [ -x "$PREFIX/bin/$BASE_CMD" ]; then
+          INTERP="$PREFIX/bin/$BASE_CMD"
+        elif command -v "$BASE_CMD" >/dev/null 2>&1; then
+          INTERP="$(command -v "$BASE_CMD")"
+        fi
+        ;;
+    esac
+    ;;
+esac
+
+if [ -z "$INTERP" ]; then
+  case "$SCRIPT" in
+    *.py) INTERP="$PREFIX/bin/python3" ;;
+    *.js|*.mjs|*.cjs) INTERP="$PREFIX/bin/node" ;;
+    *.sh) INTERP="$PREFIX/bin/bash" ;;
+    *) INTERP="$PREFIX/bin/bash" ;;
+  esac
+fi
+
+if [ ! -x "$INTERP" ]; then
+  INTERP="/system/bin/sh"
+fi
+
+exec "$INTERP" "$SCRIPT" "$@"

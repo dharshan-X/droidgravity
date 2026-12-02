@@ -56,7 +56,7 @@ sequenceDiagram
 web/
 ├── build.sh                      # Баш-оркестратор сборщика фрагментов и патчера
 ├── src.manifest                  # Декларативный манифест сборки web/generated/**
-├── patch_main.py                 # Патчер upstream main.js (Desktop Mode + монохромное Eza)
+├── patch_main.py                 # Патчер upstream main.js (Desktop Mode, Halloween Theme, Strict Sandbox proot, Side Panel)
 ├── index.html                    # Корневой HTML-шаблон хоста приложения
 ├── main.js                       # Исходный (upstream) обфусцированный бандл React UI (~9.9 МБ)
 ├── jetbox.css                    # Стили специфичных контролов и терминала
@@ -81,6 +81,8 @@ web/
 │       ├── web_optimizations.js
 │       ├── touch_model_menu.js
 │       ├── theme_sync.js
+│       ├── side_panel_browser.js
+│       ├── terminal_mobile.js    # Панель Extra Keys, IME-ресайз, шрифт и буфер для xterm.js
 │       └── startup_ready.js
 ├── src/                          # Модульные исходники фрагментов бандлов
 │   ├── boot/                     # Фрагменты раннего старта
@@ -107,11 +109,11 @@ web/
 | Бандл (`web/generated/...`) | Режим | Размер | Назначение |
 |---|---|---|---|
 | **`boot/custom-elements-guard.js`** | IIFE | ~514 B | Предотвращает краш при повторной регистрации Custom Elements в overlay-бандлах. |
-| **`boot/theme-bootstrap.js`** | IIFE | ~1.3 KB | Мгновенно применяет `light`/`dark` до первого рендера, предотвращая мигание экрана. |
+| **`boot/theme-bootstrap.js`** | IIFE | ~1.9 KB | Мгновенно применяет `light`/`dark` и вариант `halloween` (`data-ag-halloween="1"`) до первого рендера, предотвращая мигание экрана. |
 | **`bridge.core.js`** | IIFE | ~12 KB | Полифилл `window.process`, конфигурация, CSRF, discovery эндпоинтов и перехватчик `fetch`. |
-| **`patches/web_optimizations.js`** | IIFE | ~2.2 KB | Ликвидация 300мс задержки тапа, фиксация высоты `--agy-vvh` при открытии IME, GPU-композитинг. |
+| **`patches/web_optimizations.js`** | IIFE | ~4.0 KB | Ликвидация 300мс задержки тапа, фиксация высоты `--agy-vvh` при открытии IME, GPU-композитинг и адаптивный перенос строк в терминальных карточках (`group/terminal-card`, `group/run-command`). |
 | **`patches/touch_model_menu.js`** | IIFE | ~6.7 KB | Адаптация hover-меню выбора моделей Base UI под сенсорный ввод. |
-| **`patches/theme_sync.js`** | IIFE | ~4.7 KB | MutationObserver за классами `<html>`/`<body>` и передача смены темы в нативный Android. |
+| **`patches/theme_sync.js`** | IIFE | ~9.1 KB | MutationObserver за классами `<html>`/`<body>`, CSS-токены темы `Halloween` и передача темы/варианта в нативный Android. |
 | **`patches/startup_ready.js`** | IIFE | ~4.7 KB | Детектор первого полезного рендера DOM и перехватчик JS-ошибок для `AndroidBridge`. |
 | **`main.js`** | Raw + Patch | ~9.5 MB | Рабочий бандл React UI, пропатченный скриптом `patch_main.py`. |
 
@@ -161,6 +163,8 @@ web/
 | `onUiError` | `(token: string, message: string) => void` | Передает критические фатальные ошибки JS в нативный логкат и экран ошибки. |
 | `setThemeByUser`| `(theme: string) => boolean` | Передает выбранную пользователем тему (`light`/`dark`) для обновления цвета системных баров Android. |
 | `onVisualThemeChanged` | `(theme: string) => void` | Сигнализирует о смене активного CSS-оформления. |
+| `setThemeVariant` | `(variant: string) => void` | Переключает вариант тёмной темы (`"halloween"` с цветом `#120d1a` или `""`) для статус-бара, навигации и сплэша Android. |
+| `getThemeVariant` | `() => string` | Возвращает текущий активный вариант темы (`"halloween"` или `""`). |
 | `getTheme` | `() => string` | Возвращает текущую системную тему устройства. |
 | `isDesktopMode` | `() => boolean` | Проверяет, включен ли режим широкого десктопного Viewport. |
 | `setDesktopMode`| `(enabled: boolean) => void` | Динамически переключает User-Agent и Viewport WebView между мобильным и десктопным режимами. |
@@ -184,6 +188,7 @@ web/
   - `touch-action: manipulation` на кнопках, ссылках и инпутах отключает браузерную 300-миллисекундную задержку двойного тапа.
   - `visualViewport.addEventListener('resize')` динамически пересчитывает переменную `--agy-vvh` в пикселях, предотвращая дергание поля чата при выезде клавиатуры IME.
   - Выборочный `transform: translateZ(0)` форсирует GPU-слои только для ключевых контейнеров скролла (`chat-container`, `.scrollable`), предотвращая исчерпание видеопамяти и зависания RenderThread на чипах ARM Mali.
+  - Правила `terminal-card-layout` (`flex-wrap: wrap`, `flex: 1 1 14rem`, `overflow-wrap: anywhere`, `padding-right: 2.75rem`) предотвращают сжатие командной строки в 1 символ на узких мобильных экранах в карточках `.group/terminal-card` и `.group/run-command`.
 - **`touch_model_menu.js`**:
   - Выпадающий список выбора моделей Antigravity в библиотеке Base UI открывает меню уровней размышления (Low / Medium / High) исключительно по hover-событию мыши.
   - На сенсорном экране тап приводил к мгновенному выбору модели по умолчанию без раскрытия настроек.

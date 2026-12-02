@@ -36,4 +36,8 @@ for f in "$TMP"/web/generated/boot/*.js "$TMP"/web/generated/patches/*.js; do
     fi
 done
 
+grep -Fq 'terminal-card-layout' "$TMP/web/generated/patches/web_optimizations.js" || { echo "missing terminal-card-layout rule" >&2; exit 1; }
+grep -Fq 'halloween-theme' "$TMP/web/generated/patches/theme_sync.js" || { echo "missing halloween-theme rule" >&2; exit 1; }
+grep -Fq 'data-ag-halloween' "$TMP/web/generated/boot/theme-bootstrap.js" || { echo "missing data-ag-halloween bootstrap" >&2; exit 1; }
+
 echo "web build selftest: OK"

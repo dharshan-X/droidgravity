@@ -29,6 +29,7 @@ bundle iife patches/web_optimizations.js
 src/patches/web_optimizations/taps.js
 src/patches/web_optimizations/viewport.js
 src/patches/web_optimizations/gpu.js
+src/patches/web_optimizations/terminal-card.js
 src/patches/web_optimizations/public-api.js
 
 bundle iife patches/touch_model_menu.js
@@ -45,6 +46,7 @@ src/patches/touch_model_menu/public-api.js
 bundle iife patches/theme_sync.js
 src/patches/theme_sync/config.js
 src/patches/theme_sync/resolve.js
+src/patches/theme_sync/halloween.js
 src/patches/theme_sync/notify.js
 src/patches/theme_sync/install.js
 src/patches/theme_sync/public-api.js
@@ -59,3 +61,10 @@ src/patches/startup_ready/public-api.js
 
 bundle iife patches/side_panel_browser.js
 src/patches/side_panel_browser/wcv-bridge.js
+
+bundle iife patches/terminal_mobile.js
+src/patches/terminal_mobile/config.js
+src/patches/terminal_mobile/keys.js
+src/patches/terminal_mobile/ime-resize.js
+src/patches/terminal_mobile/install.js
+src/patches/terminal_mobile/public-api.js

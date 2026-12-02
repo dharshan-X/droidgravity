@@ -22,6 +22,7 @@ import enterprise_auth
 import faccessat
 import fchmodat
 import sidecar_unsandbox
+import android_sandbox
 import sigill_handler
 import resolv_redirect
 import crash_suppressor
@@ -34,6 +35,7 @@ ACTIVE_MODULES = [
     faccessat,
     fchmodat,
     sidecar_unsandbox,
+    android_sandbox,
     sigill_handler,
     resolv_redirect,
     crash_suppressor,

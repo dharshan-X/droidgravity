@@ -147,6 +147,8 @@ public class MainActivity extends Activity
 
         themeManager = new ThemeManager(this);
         themeManager.applyToActivity(this);
+        com.agy.ui.webview.SandboxPrefs.syncConfigFile(
+                this, com.agy.ui.webview.SandboxPrefs.isStrictProot(this));
 
 
         oauthManager = new OAuthManager();

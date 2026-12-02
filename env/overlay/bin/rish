@@ -1,5 +1,9 @@
 #!/system/bin/sh
 # Shizuku shell helper; PREFIX is derived from this installed script when needed.
+if [ "${AGY_SANDBOX_ACTIVE:-0}" = "1" ] && [ "${AGY_SANDBOX_BYPASS:-0}" != "1" ]; then
+  echo "[AGY-SANDBOX BLOCKED] rish is disabled inside sandbox. Re-run with BypassSandbox or user approval to elevate." >&2
+  exit 126
+fi
 BASEDIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)"
 if [ -z "${PREFIX:-}" ]; then
   PREFIX="$(CDPATH= cd -- "$BASEDIR/.." 2>/dev/null && pwd)"

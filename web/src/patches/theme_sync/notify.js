@@ -2,7 +2,18 @@
  * patches/theme_sync/notify.js - push the resolved theme to native Android.
  */
 function notify() {
+  injectHalloweenStyles();
   var theme = resolveTheme();
+  var hlw = (theme === 'dark') && detectHalloweenFlag();
+  try {
+    if (doc && doc.documentElement) {
+      if (hlw) doc.documentElement.setAttribute('data-ag-halloween', '1');
+      else doc.documentElement.removeAttribute('data-ag-halloween');
+    }
+    if (window.Android && typeof window.Android.setThemeVariant === 'function') {
+      window.Android.setThemeVariant(hlw ? 'halloween' : '');
+    }
+  } catch (e) {}
   if (theme === state.last) return theme;
   state.last = theme;
   state.notifications++;

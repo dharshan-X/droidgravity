@@ -11,11 +11,13 @@ public final class ThemeController {
     private final Context appContext;
     private Context currentContext;
     private int mode;
+    private String variant;
 
     public ThemeController(Context context) {
         this.appContext = context.getApplicationContext();
         this.currentContext = context;
         this.mode = ThemePrefs.load(this.appContext);
+        this.variant = ThemePrefs.loadVariant(this.appContext);
     }
 
     public void updateContext(Context context) {
@@ -28,6 +30,14 @@ public final class ThemeController {
         return mode;
     }
 
+    public String variant() {
+        return isHalloween() ? ThemeColors.THEME_HALLOWEEN : "";
+    }
+
+    public boolean isHalloween() {
+        return ThemeColors.THEME_HALLOWEEN.equals(variant) && isDark();
+    }
+
     public void setMode(int newMode) {
         if (newMode < ThemeColors.MODE_SYSTEM || newMode > ThemeColors.MODE_LIGHT) {
             return;
@@ -36,13 +46,46 @@ public final class ThemeController {
         ThemePrefs.save(appContext, newMode);
     }
 
+    public void setVariant(String newVariant) {
+        String norm = ThemeColors.THEME_HALLOWEEN.equalsIgnoreCase(newVariant)
+                ? ThemeColors.THEME_HALLOWEEN : "";
+        if (norm.equals(this.variant)) {
+            return;
+        }
+        this.variant = norm;
+        ThemePrefs.saveVariant(appContext, norm);
+        applyWindowColors();
+    }
+
+    private void applyWindowColors() {
+        final boolean dark = isDark();
+        LauncherIconSwitcher.scheduleSwitch(dark);
+        final Activity activity = currentContext instanceof Activity
+                ? (Activity) currentContext : null;
+        if (activity != null) {
+            final int bg = getBackgroundColor();
+            MainThreadPost.post(new Runnable() {
+                @Override
+                public void run() {
+                    ActivityPainter.apply(activity, dark, bg);
+                }
+            });
+        }
+    }
+
     /**
-     * Persist and apply an explicit "light"/"dark" choice (from the Web UI).
+     * Persist and apply an explicit "light"/"dark"/"halloween" choice (from the Web UI).
      * Returns false for any other value. Also keeps the launcher in sync.
      */
     public boolean setTheme(String theme) {
-        if (ThemeColors.THEME_LIGHT.equalsIgnoreCase(theme)) {
+        if (ThemeColors.THEME_HALLOWEEN.equalsIgnoreCase(theme)) {
+            setMode(ThemeColors.MODE_DARK);
+            this.variant = ThemeColors.THEME_HALLOWEEN;
+            ThemePrefs.saveVariant(appContext, this.variant);
+        } else if (ThemeColors.THEME_LIGHT.equalsIgnoreCase(theme)) {
             setMode(ThemeColors.MODE_LIGHT);
+            this.variant = "";
+            ThemePrefs.saveVariant(appContext, "");
         } else if (ThemeColors.THEME_DARK.equalsIgnoreCase(theme)) {
             setMode(ThemeColors.MODE_DARK);
         } else if ("system".equalsIgnoreCase(theme) || "default".equalsIgnoreCase(theme)) {
@@ -53,18 +96,7 @@ public final class ThemeController {
         // The bridge calls this on a WebView thread; window/bars must change on
         // the main thread. Apply right away so status/nav bars and the window
         // background track the Web UI without waiting for a resume.
-        LauncherIconSwitcher.scheduleSwitch(isDark());
-        final Activity activity = currentContext instanceof Activity
-                ? (Activity) currentContext : null;
-        if (activity != null) {
-            final boolean dark = isDark();
-            MainThreadPost.post(new Runnable() {
-                @Override
-                public void run() {
-                    ActivityPainter.apply(activity, dark);
-                }
-            });
-        }
+        applyWindowColors();
         return true;
     }
 
@@ -80,19 +112,20 @@ public final class ThemeController {
 
     /** Called when the Web UI paints a visual theme, without altering user mode preference. */
     public void onVisualThemeChanged(final String visual) {
+        if (ThemeColors.THEME_HALLOWEEN.equalsIgnoreCase(visual)) {
+            setMode(ThemeColors.MODE_DARK);
+            this.variant = ThemeColors.THEME_HALLOWEEN;
+            ThemePrefs.saveVariant(appContext, this.variant);
+            applyWindowColors();
+            return;
+        }
         final boolean dark = "dark".equalsIgnoreCase(visual);
         setMode(dark ? ThemeColors.MODE_DARK : ThemeColors.MODE_LIGHT);
-        LauncherIconSwitcher.scheduleSwitch(dark);
-        final Activity activity = currentContext instanceof Activity
-                ? (Activity) currentContext : null;
-        if (activity != null) {
-            MainThreadPost.post(new Runnable() {
-                @Override
-                public void run() {
-                    ActivityPainter.apply(activity, dark);
-                }
-            });
+        if (!dark && !this.variant.isEmpty()) {
+            this.variant = "";
+            ThemePrefs.saveVariant(appContext, "");
         }
+        applyWindowColors();
     }
 
     /** Effective theme as a "light"/"dark" string (system mode is resolved). */
@@ -111,15 +144,24 @@ public final class ThemeController {
     }
 
     public int getBackgroundColor() {
-        return isDark() ? ThemeColors.COLOR_DARK : ThemeColors.COLOR_LIGHT;
+        if (!isDark()) {
+            return ThemeColors.COLOR_LIGHT;
+        }
+        return isHalloween() ? ThemeColors.COLOR_HALLOWEEN : ThemeColors.COLOR_DARK;
     }
 
     public String getBackgroundHex() {
-        return isDark() ? ThemeColors.BG_DARK_HEX : ThemeColors.BG_LIGHT_HEX;
+        if (!isDark()) {
+            return ThemeColors.BG_LIGHT_HEX;
+        }
+        return isHalloween() ? ThemeColors.BG_HALLOWEEN_HEX : ThemeColors.BG_DARK_HEX;
     }
 
     public String getForegroundHex() {
-        return isDark() ? ThemeColors.FG_DARK_HEX : ThemeColors.FG_LIGHT_HEX;
+        if (!isDark()) {
+            return ThemeColors.FG_LIGHT_HEX;
+        }
+        return isHalloween() ? ThemeColors.FG_HALLOWEEN_HEX : ThemeColors.FG_DARK_HEX;
     }
 
     public boolean isLauncherDark() {

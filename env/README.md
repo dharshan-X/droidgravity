@@ -28,6 +28,8 @@ env/
 │   │   ├── agy-daemon      # Фоновый автономный диспетчер задач и планировщик
 │   │   ├── agy-fix-paths   # Утилита динамической нормализации шебангов и путей
 │   │   ├── agy-notify      # Утилита управления системными уведомлениями Android
+│   │   ├── agy-run         # Запуск скриптов на noexec-разделах (/storage/emulated/0)
+│   │   ├── agy-sandbox     # Двухуровневая Android-песочница (Tier 1 LD_PRELOAD + Tier 2 proot)
 │   │   ├── agy-upgrade     # Менеджер безопасного обновления, бэкапа и миграций
 │   │   ├── rish            # Клиент Shizuku для привилегированного шелла (uid=2000)
 │   │   └── cs              # Заглушка для language server
@@ -36,13 +38,18 @@ env/
 │   │   ├── pkg/repo.conf   # Конфигурация репозиториев pkg (зеркала Termux)
 │   │   ├── profile.d/      # Скрипты инициализации оболочки (00-env.sh)
 │   │   ├── tls/            # Сертификаты cert.pem и конфигурация openssl.cnf
+│   │   ├── bash.bashrc     # Интерактивный промпт (PS1 + git + sandbox), история и алиасы
 │   │   ├── hosts           # Базовая таблица разрешения имен localhost
+│   │   ├── inputrc         # Настройки Readline (поиск по истории, автодополнение)
 │   │   ├── motd            # Приветственное сообщение терминала
 │   │   ├── profile         # Корневой профиль bash-сессии
 │   │   └── resolv.conf     # Публичные DNS-серверы (1.1.1.1, 8.8.8.8)
 │   └── lib/                # Системные разделяемые библиотеки
 │       ├── libtermux-exec.so # Библиотека перехвата execve для трансляции путей
+│       ├── libagy_sandbox.so # Bionic LD_PRELOAD: posix_spawn/execve фикс + охрана песочницы
 │       └── daemon/         # Модули Python для реализации agy-daemon
+├── libagy_sandbox/         # Исходники и сборка libagy_sandbox.so (ARMv8.0-A Bionic)
+├── seed-packages.txt       # Авто-устанавливаемые CLI пакеты (ripgrep, jq, fd, proot)
 ├── pkg/                    # Автономный пакетный менеджер pkg (Bash + AWK)
 │   ├── pkg                 # Исполняемый интерфейс командной строки (CLI)
 │   └── lib/                # Модульная библиотека функций pkg

@@ -24,19 +24,26 @@
 ## 2. Terminal Execution Rules
 
 - **Pre-configured Environment (NO REDUNDANT EXPORTS):**
-  Antigravity pre-configures `$PATH` (`$PREFIX/bin:/system/bin`), `$HOME`, and `$PREFIX` for every shell command.
-  **DO NOT** prepend `export PATH=...` or `export HOME=...` before commands. Execute binaries (`python`, `git`, `pkg`, `bash`, `agy-daemon`) directly.
-- **No Bubblewrap / Desktop Sandboxing:**
-  Standard desktop Linux bubblewrap (`bwrap`) is **not supported** by the Android kernel and SELinux. Never attempt to invoke `bwrap` or run commands wrapped in desktop sandboxes. All shell commands execute directly within the native userspace shell.
-- **Shared Storage `noexec` Restriction:**
+  Antigravity pre-configures `$PATH` (`$PREFIX/bin:/system/bin`), `$HOME`, `$PREFIX`, and `LD_PRELOAD` (`libtermux-exec.so` + `libagy_sandbox.so`) for every shell command.
+  **DO NOT** prepend `export PATH=...` or `export HOME=...` before commands. Execute binaries (`python`, `git`, `pkg`, `bash`, `rg`, `jq`, `fd`, `agy-daemon`, `agy-sandbox`) directly.
+- **Two-Tier Android Sandbox (`agy-sandbox`):**
+  - Standard desktop `bwrap` and Linux user namespaces are unsupported by the Android kernel. Instead, Antigravity routes sandboxed commands and interactive terminals through **`agy-sandbox`**:
+    - **Tier 1 (Default):** `PR_SET_NO_NEW_PRIVS`, `setrlimit`, pre-exec command vetting, and `libagy_sandbox.so` (`LD_PRELOAD`) enforcing workspace-only writes, protecting `~/.gemini`, `~/.config`, and `runtime/` from reads/writes, blocking privilege escalation (`rish`, `am`, `pm`, `su`), and enforcing `AGY_SANDBOX_NETWORK=0` when offline mode is selected.
+    - **Tier 2 (`proot` Strict Mode):** Enabled via the **Strict Sandbox (proot)** toggle in Settings (`--strict` / `--tier 2`), or automatically for statically linked binaries. Auto-installs `proot` via `pkg` on demand (gracefully falling back to Tier 1 if offline).
+  - Use `BypassSandbox=true` (requires user approval) only when a command genuinely needs privileged `rish`, `pkg install`, or writes outside the active workspace.
+  - Inspect blocked attempts via `agy-logs sandbox [--blocked-only]`.
+- **Shared Storage `noexec` Restriction & `agy-run`:**
   Android mounts `/storage/emulated/0` with the `noexec` flag. Directly running `./script.sh` or executable binaries from shared storage fails with `Permission denied` (exit code 126).
-  **Always invoke scripts with their explicit interpreter:**
+  **Always use `agy-run` or the explicit interpreter:**
   ```bash
+  agy-run script.sh
   bash script.sh
-  python script.py
+  python3 script.py
   sh script.sh
   ```
   Native compiled binaries must reside in `$PREFIX/bin` or internal storage (`$HOME/`).
+- **Pre-Seeded Developer CLI Tools:**
+  `ripgrep` (`rg`), `jq`, `fd`, and `proot` are declared in `seed-packages.txt` for automatic background provisioning via `pkg`. Prefer `rg` and `fd` over slow recursive `grep`/`find` on large codebases.
 - **Path Quoting:**
   Shared storage paths frequently contain spaces (e.g. `/storage/emulated/0/Documents/antigravity release/`). Always quote file paths in commands.
 - **Git on Android Shared Storage:**
