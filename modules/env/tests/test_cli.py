@@ -30,6 +30,14 @@ class TestCli(unittest.TestCase):
         data = json.loads(res.stdout)
         self.assertIn("ok", data)
 
+    def test_system_cli_net_check_json(self):
+        script = os.path.join(CLI_DIR, "agy_system.py")
+        res = subprocess.run([sys.executable, script, "--json", "net", "--check"], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        data = json.loads(res.stdout)
+        self.assertIn("gateway", data)
+        self.assertIn("local_check", data)
+
     def test_logs_cli_help(self):
         script = os.path.join(CLI_DIR, "agy_logs.py")
         res = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True)

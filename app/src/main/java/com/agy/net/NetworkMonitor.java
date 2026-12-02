@@ -4,17 +4,24 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.util.Log;
 
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
 /**
  * Watches the system default network and notifies its listener on every
- * connectivity change. Degrades to a no-op (older device, missing permission,
- * SecurityException) instead of breaking core startup.
+ * connectivity change (debounced to coalesce multi-callback interface handoffs).
+ * Degrades to a no-op instead of breaking core startup.
  */
 public final class NetworkMonitor {
 
     private static final String TAG = "NetworkMonitor";
+    private static final long DEBOUNCE_MS = 150L;
 
     public interface Listener {
         void onNetworkChanged();
@@ -22,9 +29,12 @@ public final class NetworkMonitor {
 
     private final Context appContext;
     private final Listener listener;
+    private final Object debounceLock = new Object();
 
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback callback;
+    private ScheduledExecutorService scheduler;
+    private ScheduledFuture<?> pendingNotify;
     private boolean registered;
 
     public NetworkMonitor(Context context, Listener listener) {
@@ -48,20 +58,26 @@ public final class NetworkMonitor {
                 Log.w(TAG, "ConnectivityManager unavailable; DNS refresh disabled");
                 return;
             }
+            ensureScheduler();
             ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    notifyChanged();
+                    scheduleNotify();
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    notifyChanged();
+                    scheduleNotify();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    scheduleNotify();
                 }
 
                 @Override
                 public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-                    notifyChanged();
+                    scheduleNotify();
                 }
             };
             cm.registerDefaultNetworkCallback(cb);
@@ -78,6 +94,16 @@ public final class NetworkMonitor {
 
     /** Idempotent teardown. Safe to call from any thread; never throws. */
     public synchronized void unregister() {
+        synchronized (debounceLock) {
+            if (pendingNotify != null) {
+                pendingNotify.cancel(false);
+                pendingNotify = null;
+            }
+            if (scheduler != null) {
+                scheduler.shutdownNow();
+                scheduler = null;
+            }
+        }
         if (!registered || connectivityManager == null || callback == null) {
             registered = false;
             callback = null;
@@ -91,6 +117,30 @@ public final class NetworkMonitor {
             registered = false;
             connectivityManager = null;
             callback = null;
+        }
+    }
+
+    private void ensureScheduler() {
+        synchronized (debounceLock) {
+            if (scheduler == null || scheduler.isShutdown()) {
+                scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "agy-net-monitor");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+        }
+    }
+
+    private void scheduleNotify() {
+        synchronized (debounceLock) {
+            if (scheduler == null || scheduler.isShutdown()) {
+                return;
+            }
+            if (pendingNotify != null) {
+                pendingNotify.cancel(false);
+            }
+            pendingNotify = scheduler.schedule(this::notifyChanged, DEBOUNCE_MS, TimeUnit.MILLISECONDS);
         }
     }
 

@@ -115,8 +115,17 @@ public final class ExecHandler {
             pb.environment().put("HOME", home);
             pb.environment().put("PREFIX", home + "/usr");
             pb.environment().put("TERMUX__PREFIX", home + "/usr");
+            pb.environment().put("TERMUX_APP__DATA_DIR", home);
             pb.environment().put("PATH", home + "/usr/bin:" + home + "/runtime/bin:/system/bin:" + System.getenv("PATH"));
             pb.environment().put("RISH_APPLICATION_ID", context.getPackageName());
+            com.agy.core.CoreEnvironment.applyTlsEnvironment(
+                    context, pb.environment(), new File(home, "runtime/certs/ca-certificates.crt"));
+            com.agy.core.CoreEnvironment.applyProxyEnvironment(
+                    pb.environment(), com.agy.net.DnsCollector.collectSnapshot(context));
+            String currentGoDebug = pb.environment().get("GODEBUG");
+            if (currentGoDebug == null || currentGoDebug.isEmpty() || "netdns=go".equals(currentGoDebug)) {
+                pb.environment().put("GODEBUG", "netdns=cgo");
+            }
             if (useRish || !sandboxed) {
                 pb.environment().remove("LD_LIBRARY_PATH");
             } else {

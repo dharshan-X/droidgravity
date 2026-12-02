@@ -104,7 +104,7 @@ graph TD
   - Статические файлы (`files/web/*`) отдаются напрямую из локального кэша приложения в памяти, не нагружая Go-сервер ядра. RPC и веб-сокеты (`/exa.*`, `/jetski.*`, streaming) прозрачно пропускаются к ядру.
   - `LoopbackSidecarProxy` перехватывает `GET`/`HEAD`-запросы сайдкаров (`http://localhost:<port>` / `http://127.0.0.1:<port>` с параметром `?token=...`), сохраняет в памяти токен и session cookie порта и прокидывает их в подресурсы (`/styles.css`, `/app.js`, `/preload.js`, `/api/*`), обходя кросс-схемную блокировку `SameSite`-cookie между `https://127.0.0.1` и `http://localhost` в WebView.
 - **`AppHtmlInjector`**:
-  - Внедряет в `<head>` веб-бандла строгую директиву Content-Security-Policy (CSP), разрешая внешние HTTPS-ресурсы и локальные loopback HTTP/WS-подключения/фреймы (`localhost`, `127.0.0.1`) для встроенных сайдкаров, таких как Swarm.
+  - Внедряет в `<head>` веб-бандла строгую директиву Content-Security-Policy (CSP), разрешая внешние HTTPS-ресурсы и локальные loopback HTTP/WS-подключения/фреймы (`localhost`, `127.0.0.1`, `[::1]`) для встроенных сайдкаров, таких как Swarm.
   - Инициализирует глобальные объекты `window.__APP_CONFIG__`, `window.__AG_ENDPOINTS__`, `window.__AG_CSRF__` и одноразовый криптографический токен `blobBridgeToken`.
 - **Файловый пикер и загрузки (`FileDownloader`)**:
   - Обрабатывает загрузки обычных файлов и Base64 Blobs (`saveBlob`).
@@ -122,7 +122,8 @@ graph TD
 | `open_url` | `BrowserHandler` | Открытие внешних ссылок и системных документов через `UriDispatcher`. |
 | `wakelock` | `PowerHandler` | Захват и освобождение именованных частичных WakeLock'ов для длительных скриптов. |
 | `clipboard` / `clipboard_set` | `ClipboardHandler` | Асинхронное чтение и запись в системный буфер обмена на UI-потоке. |
-| `system_info` | `DeviceHandler` | Сбор телеметрии: уровень заряда батареи, статус зарядки, тип сети, свободная память и диск. |
+| `system_info` | `DeviceHandler` | Сбор телеметрии: уровень заряда батареи, статус зарядки, современный сетевой снимок (`NetworkCapabilities`/`LinkProperties` в `network_details`), свободная память и диск. |
+| `network_status` / `refresh_network` | `DeviceHandler` | Полный снимок DNS, Private DNS, HTTP-прокси, `NO_PROXY` и CA-бандла; `refresh_network` принудительно синхронизирует `resolv.conf`/`hosts`/`proxy.env`/`cert.pem`. |
 | `vibrate` | `DeviceHandler` | Тактильный отклик (Haptic Feedback) заданной длительности. |
 | `toast` | `DeviceHandler` | Отображение нативных всплывающих сообщений (Toast). |
 | `exec` | `ExecHandler` | Выполнение команд в изолированной среде `agy-sandbox` (Tier 1 `LD_PRELOAD` / Tier 2 `proot` через `SandboxPrefs`) или в повышенном `rish` через Shizuku (исключая вложенную песочницу) с таймаутом и захватом потоков. |
@@ -146,8 +147,8 @@ graph TD
 
 ### 2.5. Темы, вариант Halloween и динамические иконки (`com.agy.theme`)
 
-- **Хэллоуин-тема и цветовая синхронизация (`ThemeColors`, `ThemePrefs`, `ThemeController`, `ActivityPainter`):**
-  Поверх базовых режимов `system` / `dark` / `light` поддерживается вариант тёмной темы `"halloween"` (`ThemePrefs` `theme_variant_v1`), окрашивающий статус-бар, панель навигации, окно, WebView и сплэш-экран в глубокий сливово-обсидиановый цвет `#120d1a` (`COLOR_HALLOWEEN`) со светлой костяной типографикой `#f4ede4`. Переключение доступно через JS-мост (`setThemeVariant` / `getThemeVariant`) и пробрасывается при старте через `window.__AG_THEME_VARIANT__`.
+- **Хэллоуин-тема и цветовая синхронизация (`ThemeColors`, `ThemePrefs`, `ThemeController`, `ActivityPainter`, `SplashLoadingHtml`):**
+  Поверх базовых режимов `system` / `dark` / `light` поддерживается вариант тёмной темы `"halloween"` (`ThemePrefs` `theme_variant_v1`), окрашивающий статус-бар, панель навигации, окно, WebView и сплэш-экран в глубокий сливово-обсидиановый цвет `#120d1a` (`COLOR_HALLOWEEN`) со светлой костяной типографикой `#f4ede4`, а на загрузочном сплеше (`SplashLoadingHtml`) отображающий SVG-тыкву Джека и оранжево-фиолетовые индикаторы. Переключение доступно через JS-мост (`setThemeVariant` / `getThemeVariant`) и пробрасывается при старте через `window.__AG_THEME_VARIANT__`.
 - **Архитектурный паттерн Duolingo-style Launcher:**
   Вместо `activity-alias` в манифесте объявлены два реальных Activity:
   - `LauncherDarkActivity extends MainActivity` (тема `@style/SplashThemeDark`)
@@ -167,9 +168,12 @@ graph TD
 - **`CdpProxyServer`**:
   - Слушает на `127.0.0.1:<ephemeralPort>` и проксирует HTTP-эндпоинты (`/json/version`, `/json`, `/json/list`, `/json/new`, `/json/close/<id>`, `/json/activate/<id>`), `/devtools/page/<id>` WebSocket и `/devtools/browser` WebSocket к абстрактному Unix-сокету `@webview_devtools_remote_<pid>`.
   - Атомарно создает и удаляет `$HOME/.config/google-chrome/DevToolsActivePort` и `$HOME/.config/chromium/DevToolsActivePort` для детектирования браузера в `language_server`.
-- **`CoreEnvironment`**:
+- **`CoreEnvironment` & Сетевая синхронизация (`DnsCollector`, `CaBundleSync`, `NetworkConfigWriter`, `NetworkMonitor`)**:
   - Экспортирует `CHROME_DEVTOOLS_MCP_JS` на `runtime/bin/chrome-devtools-mcp.py`, запускаемый через шим `runtime/bin/agy-node` на встроенном Python 3.
-  - Экспортирует `OPENSSL_CONF` на `$PREFIX/etc/tls/openssl.cnf` (и `SSL_CERT_FILE` на хранилище сертификатов рантайма), предотвращая ошибку инициализации OpenSSL/Node.js (`EACCES` / `exit status 13`) при наличии стороннего каталога Termux на устройстве.
+  - `DnsCollector` собирает DNS активной валидированной сети (не смешивая неактивные интерфейсы), search domains, статус Private DNS (DoT) и системный HTTP-прокси (`ProxyInfo`); `NetworkMonitor` применяет 150 мс debounce и обновляет конфиги только при реальном изменении снимка.
+  - `CaBundleSync` собирает читаемый даже внутри sandbox бандл `$HOME/etc/tls/cert.pem` (Mozilla roots + пользовательские CA из `AndroidCAStore`), а `NetworkConfigWriter` атомарно синхронизирует `resolv.conf`, `hosts`, `proxy.env` (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) и `network.json` во всех трех корнях `$HOME/etc`, `$PREFIX/etc` и `runtime/etc`.
+  - `CoreEnvironment` передает `GODEBUG=netdns=go` только glibc-ядру `language_server`, тогда как `ShellBridgeInstaller` (формат `4`), `ExecHandler` и `00-env.sh` переключают Bionic-утилиты (`gh`, `curl`, `python3`, `git`) на `GODEBUG=netdns=cgo` (Android `netd`), единый CA-бандл (`REQUESTS_CA_BUNDLE`, `PIP_CERT`, `NODE_EXTRA_CA_CERTS`) и живой `proxy.env`.
+  - `CoreReadyProbe`, `LoopbackSidecarProxy` и `network_security_config.xml` поддерживают IPv6 loopback `::1` и обходят системный HTTP-прокси (`Proxy.NO_PROXY`) для локального loopback IPC.
 
 ---
 

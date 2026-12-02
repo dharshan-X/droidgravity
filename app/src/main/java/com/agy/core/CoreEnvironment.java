@@ -27,7 +27,8 @@ public final class CoreEnvironment {
                 + " appDataDir=" + rm.getAppDataDir().getAbsolutePath()
                 + " projectsDir=" + rm.getProjectsDir().getAbsolutePath()
                 + " TMPDIR=" + rm.appContext().getCacheDir().getAbsolutePath());
-        env.put("SSL_CERT_FILE", rm.getCertFile().getAbsolutePath());
+        File prefix = new File(files, com.agy.install.EnvPaths.PREFIX_DIR);
+        applyTlsEnvironment(rm.appContext(), env, rm.getCertFile());
         String inheritedPath = env.get("PATH");
         env.put("PATH", bin.getAbsolutePath()
                 + (inheritedPath == null || inheritedPath.isEmpty() ? "" : ":" + inheritedPath));
@@ -35,12 +36,11 @@ public final class CoreEnvironment {
         // does not exist on Android). Prefer runtime/bin/bash bridge so Bionic
         // tools inherit LD_PRELOAD (libtermux-exec + libagy_sandbox), PATH, and
         // sandbox routing, then fallback to prefix bash and Android's sh.
-        File prefix = new File(files, com.agy.install.EnvPaths.PREFIX_DIR);
         env.put("PREFIX", prefix.getAbsolutePath());
         env.put("TERMUX__PREFIX", prefix.getAbsolutePath());
         env.put("TERMUX__ROOTFS", "/");
         env.put("TERMUX_APP__DATA_DIR", files.getAbsolutePath());
-        env.put("OPENSSL_CONF", new File(prefix, "etc/tls/openssl.cnf").getAbsolutePath());
+        applyProxyEnvironment(env, com.agy.net.DnsCollector.collectSnapshot(rm.appContext()));
         File prefixBash = new File(prefix, com.agy.install.EnvPaths.BASH_REL);
         File runtimeBash = new File(bin, "bash");
         if (runtimeBash.isFile() && runtimeBash.canExecute()) {
@@ -90,5 +90,64 @@ public final class CoreEnvironment {
         // RuntimeManager.coreCommand() already preloads it into language_server via the
         // glibc loader's CLI argument: --preload <path>/liblse_compat.so.
         env.remove("LD_PRELOAD");
+    }
+
+    /** Applies unified TLS certificate bundle, OpenSSL config, and Node extra CAs to a process env. */
+    public static void applyTlsEnvironment(
+            android.content.Context ctx, Map<String, String> env, File fallbackCert) {
+        if (ctx == null || env == null) {
+            return;
+        }
+        File prefix = com.agy.install.EnvPaths.prefix(ctx);
+        File caFile = com.agy.net.CaBundleSync.resolveReadableCaFile(ctx, fallbackCert);
+        if (caFile != null && caFile.isFile()) {
+            String caPath = caFile.getAbsolutePath();
+            env.put("SSL_CERT_FILE", caPath);
+            env.put("CURL_CA_BUNDLE", caPath);
+            env.put("GIT_SSL_CAINFO", caPath);
+            env.put("REQUESTS_CA_BUNDLE", caPath);
+            env.put("PIP_CERT", caPath);
+        }
+        File opensslConf = new File(prefix, "etc/tls/openssl.cnf");
+        if (opensslConf.isFile()) {
+            env.put("OPENSSL_CONF", opensslConf.getAbsolutePath());
+        }
+        File certDir = new File(prefix, "etc/tls/certs");
+        if (certDir.isDirectory()) {
+            env.put("SSL_CERT_DIR", certDir.getAbsolutePath());
+        }
+        File userCas = com.agy.net.CaBundleSync.userExtraFile(ctx);
+        if (userCas.isFile() && userCas.length() > 0) {
+            env.put("NODE_EXTRA_CA_CERTS", userCas.getAbsolutePath());
+        } else {
+            env.remove("NODE_EXTRA_CA_CERTS");
+        }
+    }
+
+    /** Applies active system HTTP proxy and NO_PROXY exclusions to a process environment map. */
+    public static void applyProxyEnvironment(
+            Map<String, String> env, com.agy.net.DnsCollector.NetworkSnapshot snap) {
+        if (env == null || snap == null) {
+            return;
+        }
+        String noProxy = snap.effectiveNoProxy();
+        env.put("NO_PROXY", noProxy);
+        env.put("no_proxy", noProxy);
+        String proxyUrl = snap.httpProxyUrl();
+        if (!proxyUrl.isEmpty()) {
+            env.put("HTTP_PROXY", proxyUrl);
+            env.put("HTTPS_PROXY", proxyUrl);
+            env.put("ALL_PROXY", proxyUrl);
+            env.put("http_proxy", proxyUrl);
+            env.put("https_proxy", proxyUrl);
+            env.put("all_proxy", proxyUrl);
+        } else {
+            env.remove("HTTP_PROXY");
+            env.remove("HTTPS_PROXY");
+            env.remove("ALL_PROXY");
+            env.remove("http_proxy");
+            env.remove("https_proxy");
+            env.remove("all_proxy");
+        }
     }
 }

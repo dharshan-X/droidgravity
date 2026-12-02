@@ -20,7 +20,7 @@ public final class NetworkMonitorHolder {
             monitor = new NetworkMonitor(appContext, new NetworkMonitor.Listener() {
                 @Override
                 public void onNetworkChanged() {
-                    NetworkConfigWriter.write(appContext);
+                    NetworkConfigWriter.writeIfChanged(appContext);
                 }
             });
         }

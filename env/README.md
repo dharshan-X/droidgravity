@@ -276,4 +276,12 @@ bash env/tests/invariant
 
 # 3. Полный интеграционный E2E-тест развертывания префикса
 bash env/tests/e3
+
+# 4. Тесты Bionic/proot песочницы, сетевой изоляции и редиректов /etc
+python3 env/tests/test_sandbox.py
 ```
+
+### Сетевые гарантии Bionic-окружения и Sandbox (`00-env.sh`, `pkg`, `agy-sandbox`, `libagy_sandbox.so`)
+- **`00-env.sh` & `pkg`**: сбрасывают унаследованный от ядра `GODEBUG=netdns=go` на `netdns=cgo` для корректной работы Bionic Go CLI (`gh`) через Android `netd`; подхватывают `$HOME/etc/proxy.env`, выставляют `NO_PROXY=127.0.0.1,localhost,::1,.local`, предпочитают единый CA-бандл `$HOME/etc/tls/cert.pem` (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `NODE_EXTRA_CA_CERTS`) и выводят диагностику ошибок DNS/Proxy/TLS в `pkg`.
+- **`libagy_sandbox.so`**: перенаправляет read-only открытия `/etc/resolv.conf`, `/etc/hosts`, `/etc/ssl/cert.pem`, `/etc/ssl/certs/ca-certificates.crt` и устаревших путей `com.termux` на актуальные файлы в `$HOME/etc` / `$PREFIX/etc`.
+- **`agy-sandbox` (Tier 1 & Tier 2 `proot`)**: дедуплицирует `LD_PRELOAD` по имени библиотеки, передает `PROOT_TMP_DIR` и `PROOT_LOADER`/`PROOT_LOADER_32`, защищает workspace внутри `.gemini` от затирания маскировкой секретов и монтирует `resolv.conf`, `hosts` и CA-бандл внутрь гостевого `/etc`.

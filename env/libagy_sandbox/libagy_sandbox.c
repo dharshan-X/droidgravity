@@ -538,6 +538,44 @@ static bool check_net_allowed(int sockfd, const struct sockaddr *addr, socklen_t
 
 /* ---- File Hooks ---- */
 
+static const char *rewrite_net_ro_path(const char *pathname, bool is_write, char *out, size_t out_sz) {
+    if (is_write || !pathname || pathname[0] != '/') {
+        return pathname;
+    }
+    char home_buf[PATH_MAX];
+    const char *home = get_home(home_buf, sizeof(home_buf));
+    const char *prefix = get_prefix();
+
+    if (strcmp(pathname, "/etc/resolv.conf") == 0 ||
+        strcmp(pathname, "/system/etc/resolv.conf") == 0 ||
+        strcmp(pathname, "/data/data/com.termux/files/usr/etc/resolv.conf") == 0) {
+        snprintf(out, out_sz, "%s/etc/resolv.conf", home);
+        if (access(out, R_OK) == 0) return out;
+        snprintf(out, out_sz, "%s/etc/resolv.conf", prefix);
+        if (access(out, R_OK) == 0) return out;
+        return pathname;
+    }
+    if (strcmp(pathname, "/etc/hosts") == 0 ||
+        strcmp(pathname, "/system/etc/hosts") == 0 ||
+        strcmp(pathname, "/data/data/com.termux/files/usr/etc/hosts") == 0) {
+        snprintf(out, out_sz, "%s/etc/hosts", home);
+        if (access(out, R_OK) == 0) return out;
+        snprintf(out, out_sz, "%s/etc/hosts", prefix);
+        if (access(out, R_OK) == 0) return out;
+        return pathname;
+    }
+    if (strcmp(pathname, "/etc/ssl/certs/ca-certificates.crt") == 0 ||
+        strcmp(pathname, "/etc/ssl/cert.pem") == 0 ||
+        strcmp(pathname, "/data/data/com.termux/files/usr/etc/tls/cert.pem") == 0) {
+        snprintf(out, out_sz, "%s/etc/tls/cert.pem", home);
+        if (access(out, R_OK) == 0) return out;
+        snprintf(out, out_sz, "%s/etc/tls/cert.pem", prefix);
+        if (access(out, R_OK) == 0) return out;
+        return pathname;
+    }
+    return pathname;
+}
+
 int open(const char *pathname, int flags, ...) {
     ensure_init();
     mode_t mode = 0;
@@ -547,13 +585,17 @@ int open(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    bool wr = is_write_flags(flags);
+    char rwbuf[PATH_MAX];
+    const char *eff = pathname;
     if (!g_in_hook) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, is_write_flags(flags), "open");
+        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "open");
+        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return (flags & O_CREAT) ? real_open(pathname, flags, mode) : real_open(pathname, flags);
+    return (flags & O_CREAT) ? real_open(eff, flags, mode) : real_open(eff, flags);
 }
 
 int open64(const char *pathname, int flags, ...) {
@@ -565,13 +607,17 @@ int open64(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    bool wr = is_write_flags(flags);
+    char rwbuf[PATH_MAX];
+    const char *eff = pathname;
     if (!g_in_hook) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, is_write_flags(flags), "open64");
+        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "open64");
+        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return (flags & O_CREAT) ? real_open64(pathname, flags, mode) : real_open64(pathname, flags);
+    return (flags & O_CREAT) ? real_open64(eff, flags, mode) : real_open64(eff, flags);
 }
 
 int openat(int dirfd, const char *pathname, int flags, ...) {
@@ -583,13 +629,17 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    bool wr = is_write_flags(flags);
+    char rwbuf[PATH_MAX];
+    const char *eff = pathname;
     if (!g_in_hook) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(dirfd, pathname, is_write_flags(flags), "openat");
+        bool ok = check_path_allowed(dirfd, pathname, wr, "openat");
+        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return (flags & O_CREAT) ? real_openat(dirfd, pathname, flags, mode) : real_openat(dirfd, pathname, flags);
+    return (flags & O_CREAT) ? real_openat(dirfd, eff, flags, mode) : real_openat(dirfd, eff, flags);
 }
 
 int openat64(int dirfd, const char *pathname, int flags, ...) {
@@ -601,13 +651,17 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    bool wr = is_write_flags(flags);
+    char rwbuf[PATH_MAX];
+    const char *eff = pathname;
     if (!g_in_hook) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(dirfd, pathname, is_write_flags(flags), "openat64");
+        bool ok = check_path_allowed(dirfd, pathname, wr, "openat64");
+        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return (flags & O_CREAT) ? real_openat64(dirfd, pathname, flags, mode) : real_openat64(dirfd, pathname, flags);
+    return (flags & O_CREAT) ? real_openat64(dirfd, eff, flags, mode) : real_openat64(dirfd, eff, flags);
 }
 
 int creat(const char *pathname, mode_t mode) {
@@ -634,24 +688,32 @@ int creat64(const char *pathname, mode_t mode) {
 
 FILE *fopen(const char *pathname, const char *mode) {
     ensure_init();
+    bool wr = is_write_fopen_mode(mode);
+    char rwbuf[PATH_MAX];
+    const char *eff = pathname;
     if (!g_in_hook) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, is_write_fopen_mode(mode), "fopen");
+        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "fopen");
+        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
         g_in_hook = 0;
         if (!ok) return NULL;
     }
-    return real_fopen(pathname, mode);
+    return real_fopen(eff, mode);
 }
 
 FILE *fopen64(const char *pathname, const char *mode) {
     ensure_init();
+    bool wr = is_write_fopen_mode(mode);
+    char rwbuf[PATH_MAX];
+    const char *eff = pathname;
     if (!g_in_hook) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, is_write_fopen_mode(mode), "fopen64");
+        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "fopen64");
+        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
         g_in_hook = 0;
         if (!ok) return NULL;
     }
-    return real_fopen64(pathname, mode);
+    return real_fopen64(eff, mode);
 }
 
 int unlink(const char *pathname) {

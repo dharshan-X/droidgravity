@@ -25,9 +25,34 @@ if [ -z "${AGY_APPLICATION_ID:-}" ]; then
 fi
 export AGY_APPLICATION_ID
 
-export SSL_CERT_FILE="$PREFIX/etc/tls/cert.pem"
-export CURL_CA_BUNDLE="$PREFIX/etc/tls/cert.pem"
-export GIT_SSL_CAINFO="$PREFIX/etc/tls/cert.pem"
+# TLS trust: prefer merged $HOME/etc/tls/cert.pem (Mozilla roots + user Android CAs),
+# falling back to the prefix Mozilla bundle. Avoid sandbox-blocked runtime/ paths.
+_agy_ca="$PREFIX/etc/tls/cert.pem"
+[ -s "$HOME/etc/tls/cert.pem" ] && _agy_ca="$HOME/etc/tls/cert.pem"
+export SSL_CERT_FILE="$_agy_ca"
+export CURL_CA_BUNDLE="$_agy_ca"
+export GIT_SSL_CAINFO="$_agy_ca"
+export REQUESTS_CA_BUNDLE="$_agy_ca"
+export PIP_CERT="$_agy_ca"
+[ -d "$PREFIX/etc/tls/certs" ] && export SSL_CERT_DIR="$PREFIX/etc/tls/certs"
+if [ -s "$HOME/etc/tls/user-cas.pem" ]; then
+    export NODE_EXTRA_CA_CERTS="$HOME/etc/tls/user-cas.pem"
+fi
+unset _agy_ca
+
+# System HTTP proxy sync + safe loopback NO_PROXY
+[ -r "$HOME/etc/proxy.env" ] && . "$HOME/etc/proxy.env"
+export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,::1,.local}"
+export no_proxy="${no_proxy:-$NO_PROXY}"
+
+# Force Bionic Go CLIs (gh, go tools) to use Android netd DNS instead of
+# inheriting CoreEnvironment's netdns=go (which misses /etc/resolv.conf).
+if [ -n "${AGY_GODEBUG:-}" ]; then
+    export GODEBUG="$AGY_GODEBUG"
+elif [ -z "${GODEBUG:-}" ] || [ "${GODEBUG:-}" = "netdns=go" ]; then
+    export GODEBUG="netdns=cgo"
+fi
+
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_ATTR_NOSYSTEM=1
 export GIT_TEMPLATE_DIR="$PREFIX/share/git-core/templates"

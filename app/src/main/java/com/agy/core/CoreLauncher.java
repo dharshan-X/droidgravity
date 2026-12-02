@@ -81,6 +81,7 @@ public final class CoreLauncher {
         ProcessBuilder pb = new ProcessBuilder(runtime.coreCommand());
         pb.directory(filesDir);
         pb.redirectErrorStream(true);
+        runtime.writeNetworkConfig();
         runtime.applyEnvironment(pb);
         return pb.start();
     }

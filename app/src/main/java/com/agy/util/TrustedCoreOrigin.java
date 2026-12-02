@@ -22,6 +22,9 @@ public final class TrustedCoreOrigin {
             return false;
         }
         String host = uri.getHost();
-        return "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host);
+        return "localhost".equalsIgnoreCase(host)
+                || "127.0.0.1".equals(host)
+                || "::1".equals(host)
+                || "[::1]".equals(host);
     }
 }

@@ -25,7 +25,9 @@ cmd_update() {
         idx="$PKG_INDEX/repo.$i.Packages"
         local repo_url="$url/dists/$PKG_CHANNEL/$PKG_COMPONENT/binary-$PKG_ARCH/Packages.gz"
         printf 'Get:%s %s %s/%s %s Packages\n' "$i" "$url" "$PKG_CHANNEL" "$PKG_COMPONENT" "$PKG_ARCH"
-        if curl -# -fL --retry 2 --connect-timeout 10 --cacert "$PKG_CERT" -o "$gz" "$repo_url"; then
+        local rc=0
+        curl -# -fL --retry 2 --retry-delay 1 --connect-timeout 10 --cacert "$PKG_CERT" -o "$gz" "$repo_url" || rc=$?
+        if [ "$rc" -eq 0 ]; then
             if gzip -dc "$gz" > "$idx"; then
                 printf '%s\n' "$url" > "$PKG_INDEX/repo.$i.url"
                 got=$((got + 1))
@@ -35,6 +37,7 @@ cmd_update() {
                 warn "gunzip failed: $url"
             fi
         else
+            pkg_diagnose_curl_error "$rc" "$repo_url"
             warn "unreachable: $url"
         fi
     done

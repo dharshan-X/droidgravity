@@ -13,6 +13,7 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URL;
 import java.util.HashMap;
 import java.util.List;
@@ -128,14 +129,16 @@ final class LoopbackSidecarProxy {
             Map<String, String> requestHeaders,
             PortAuth auth,
             String extraToken) throws IOException {
+        String host = uri.getHost();
+        String targetHost = ("::1".equals(host) || "[::1]".equals(host)) ? "[::1]" : "127.0.0.1";
         Uri.Builder builder = uri.buildUpon()
                 .scheme("http")
-                .encodedAuthority("127.0.0.1:" + port);
+                .encodedAuthority(targetHost + ":" + port);
         if (extraToken != null && !extraToken.isEmpty()) {
             builder.appendQueryParameter("token", extraToken);
         }
         URL url = new URL(builder.build().toString());
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
         conn.setRequestMethod(method);
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(CONNECT_TIMEOUT_MS);

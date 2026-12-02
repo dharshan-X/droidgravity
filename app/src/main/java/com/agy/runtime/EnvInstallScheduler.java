@@ -33,6 +33,8 @@ public final class EnvInstallScheduler {
                     EnvBundleManifest manifest = EnvBundleManifest.load(rm.appContext().getAssets());
                     boolean seeded = SeedPackageInstaller.installDefaults(
                             rm.appContext(), EnvInstaller.prefix(rm.appContext()), manifest.seedPackages);
+                    // Sync live DNS/hosts/proxy/CA into newly extracted or upgraded $PREFIX/etc.
+                    rm.writeNetworkConfig();
                     // The core is glibc and must not inherit bionic's LD_* vars,
                     // so bridges set the bionic env for each child only. Seeded
                     // packages can add commands, so refresh the bridge inventory after them.

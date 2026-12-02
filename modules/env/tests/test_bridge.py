@@ -50,6 +50,41 @@ class TestBridge(unittest.TestCase):
         self.assertTrue(callable(commands.clipboard_set))
         self.assertTrue(callable(commands.clipboard_get))
         self.assertTrue(callable(commands.system_info))
+        self.assertTrue(callable(commands.network_status))
+
+    def test_06_loopback_client_bypasses_http_proxy(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = b'{"ok":true,"transport":"wifi"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.handle_request, daemon=True)
+        t.start()
+        prev_proxy = os.environ.get("HTTP_PROXY")
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
+        try:
+            res = client.send_command("network_status", {}, gateway_url=f"http://127.0.0.1:{srv.server_port}/gateway")
+            self.assertTrue(res.get("ok"), msg=res)
+            self.assertEqual(res.get("transport"), "wifi")
+        finally:
+            if prev_proxy is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = prev_proxy
+            srv.server_close()
 
 if __name__ == "__main__":
     unittest.main()

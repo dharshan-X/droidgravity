@@ -77,8 +77,42 @@ def cmd_info(args):
         print("=== Android System Info ===")
         print(f"  Battery:      {res.get('battery', '?')}% {'(Charging)' if res.get('charging') else ''}")
         print(f"  Network:      {res.get('network', 'unknown')}")
+        details = res.get("network_details") or {}
+        if details:
+            print(f"  Validated:    {details.get('validated')} (PrivateDNS={details.get('private_dns_active')})")
+            if details.get("dns_servers"):
+                print(f"  DNS Servers:  {', '.join(details['dns_servers'])}")
+            if details.get("http_proxy"):
+                print(f"  HTTP Proxy:   {details['http_proxy']}")
         print(f"  Storage Free: {res.get('storage_free_mb', '?')} MB")
         print(f"  Memory Free:  {res.get('memory_free_mb', '?')} MB")
+
+
+def cmd_net(args):
+    out = {"gateway": client.send_command("network_status", {"refresh": bool(getattr(args, "refresh", False))})}
+    if getattr(args, "check", False):
+        sys.path.insert(0, os.path.join(MODULES_ENV_DIR, "diagnostics"))
+        import network_check
+        out["local_check"] = network_check.run_network_check(live_dns=getattr(args, "live", False))
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        gw = out["gateway"]
+        print("=== Android Network Status ===")
+        if gw.get("ok"):
+            print(f"  Transport:    {gw.get('transport', '?')} (validated={gw.get('validated')}, metered={gw.get('metered')})")
+            print(f"  Private DNS:  {gw.get('private_dns_active')} ({gw.get('private_dns_server') or 'auto/off'})")
+            print(f"  DNS Servers:  {', '.join(gw.get('dns_servers', []))}")
+            print(f"  HTTP Proxy:   {gw.get('http_proxy') or 'direct'}")
+            print(f"  NO_PROXY:     {gw.get('no_proxy', '')}")
+            print(f"  User CAs:     {gw.get('user_ca_count', 0)}")
+        else:
+            print(f"  Gateway:      offline ({gw.get('error', 'unreachable')})")
+        if "local_check" in out:
+            lc = out["local_check"]
+            print(f"  Local Check:  ok={lc.get('ok')} resolv_aligned={lc.get('resolv_aligned')} ca_certs={lc.get('ca_bundle', {}).get('cert_count', 0)}")
+            if "system_dns_lookup" in lc:
+                print(f"  DNS Lookup:   {lc['system_dns_lookup']}")
 
 
 def cmd_clipboard(args):
@@ -134,6 +168,13 @@ def main():
     # info
     p_info = subparsers.add_parser("info")
     p_info.set_defaults(func=cmd_info)
+
+    # net
+    p_net = subparsers.add_parser("net")
+    p_net.add_argument("--refresh", action="store_true", help="Force Android NetworkConfigWriter sync")
+    p_net.add_argument("--check", action="store_true", help="Run local resolv.conf/CA/proxy verification")
+    p_net.add_argument("--live", action="store_true", help="Probe live DNS with --check")
+    p_net.set_defaults(func=cmd_net)
 
     # clipboard
     p_clip = subparsers.add_parser("clipboard")

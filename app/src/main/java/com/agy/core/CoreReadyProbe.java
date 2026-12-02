@@ -7,6 +7,7 @@ import com.agy.util.CoreUrl;
 import com.agy.util.ProcessUtils;
 
 import java.io.InputStream;
+import java.net.Proxy;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
@@ -33,7 +34,7 @@ public final class CoreReadyProbe {
                 return false;
             }
             URL url = new URL(CoreUrl.startUrl(port));
-            connection = (HttpsURLConnection) url.openConnection();
+            connection = (HttpsURLConnection) url.openConnection(Proxy.NO_PROXY);
             connection.setConnectTimeout(800);
             connection.setReadTimeout(800);
             connection.setUseCaches(false);

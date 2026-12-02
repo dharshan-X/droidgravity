@@ -10,6 +10,7 @@ function notify() {
       if (hlw) doc.documentElement.setAttribute('data-ag-halloween', '1');
       else doc.documentElement.removeAttribute('data-ag-halloween');
     }
+    syncHalloweenOverlay(hlw);
     if (window.Android && typeof window.Android.setThemeVariant === 'function') {
       window.Android.setThemeVariant(hlw ? 'halloween' : '');
     }

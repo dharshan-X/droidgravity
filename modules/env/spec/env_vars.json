@@ -3,7 +3,12 @@
     "LANG": "C.UTF-8",
     "LC_ALL": "C.UTF-8",
     "GODEBUG": "netdns=go",
-    "ANTIGRAVITY_VSCODE_HOST": "1"
+    "ANTIGRAVITY_VSCODE_HOST": "1",
+    "NO_PROXY": "127.0.0.1,localhost,::1,.local",
+    "no_proxy": "127.0.0.1,localhost,::1,.local"
+  },
+  "cli_overrides": {
+    "GODEBUG": "netdns=cgo"
   },
   "relative_to_app": {
     "HOME": ".",

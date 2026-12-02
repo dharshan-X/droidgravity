@@ -57,6 +57,10 @@ public final class GatewayDispatcher {
                 return clipboardHandler.handle(payload);
             case "system_info":
                 return deviceHandler.handleSystemInfo();
+            case "network_status":
+                return deviceHandler.handleNetworkStatus(payload.optBoolean("refresh", false));
+            case "refresh_network":
+                return deviceHandler.handleNetworkStatus(true);
             case "vibrate":
                 return deviceHandler.handleVibrate(payload);
             case "toast":

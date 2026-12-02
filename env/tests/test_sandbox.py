@@ -314,6 +314,39 @@ class TestAndroidSandbox(unittest.TestCase):
         self.assertIn("TIER=2", res.stdout)
         self.assertIn("EXISTS=False", res.stdout)
 
+    def test_09_ro_net_path_redirect_and_user_proxy_preservation(self):
+        etc_dir = os.path.join(self.fake_home, "etc")
+        os.makedirs(etc_dir, exist_ok=True)
+        resolv_file = os.path.join(etc_dir, "resolv.conf")
+        with open(resolv_file, "w", encoding="utf-8") as f:
+            f.write("options timeout:2 attempts:2\nnameserver 1.1.1.1\n")
+        proxy_file = os.path.join(etc_dir, "proxy.env")
+        with open(proxy_file, "w", encoding="utf-8") as f:
+            f.write("export NO_PROXY='127.0.0.1,localhost,::1'\nexport HTTP_PROXY='http://127.0.0.1:7890'\n")
+
+        py_code = (
+            "import os\n"
+            "data = open('/etc/resolv.conf').read()\n"
+            "assert 'nameserver 1.1.1.1' in data, data\n"
+            "print('RESOLV_OK')\n"
+            "print('GODEBUG=' + os.environ.get('GODEBUG', ''))\n"
+            "print('HTTP_PROXY=' + os.environ.get('HTTP_PROXY', ''))\n"
+            "print('NO_PROXY=' + os.environ.get('NO_PROXY', ''))\n"
+        )
+        res = self._run_sandboxed(
+            [sys.executable, "-c", py_code],
+            extra_env={
+                "GODEBUG": "netdns=go",
+                "EXEBOXESCAPE": "1",
+                "HTTP_PROXY": "http://127.0.0.1:7890",
+            },
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout} stderr={res.stderr}")
+        self.assertIn("RESOLV_OK", res.stdout)
+        self.assertIn("GODEBUG=netdns=cgo", res.stdout)
+        self.assertIn("HTTP_PROXY=http://127.0.0.1:7890", res.stdout)
+        self.assertIn("NO_PROXY=127.0.0.1,localhost,::1", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

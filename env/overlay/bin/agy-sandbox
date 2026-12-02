@@ -199,6 +199,49 @@ def extract_cmd_string(cmd_args: list) -> str:
     return " ".join(cmd_args)
 
 
+def load_proxy_env(home: str) -> dict:
+    """Parse key=value exports from $HOME/etc/proxy.env without invoking a shell."""
+    out = {}
+    proxy_file = os.path.join(home, "etc", "proxy.env")
+    if not os.path.isfile(proxy_file):
+        return out
+    try:
+        with open(proxy_file, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if line.startswith("export ") and "=" in line:
+                    kv = line[7:].split("=", 1)
+                    k = kv[0].strip()
+                    v = kv[1].strip()
+                    if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+                        v = v[1:-1]
+                    if k:
+                        out[k] = v
+    except Exception:
+        pass
+    return out
+
+
+def bind_proot_secret_mask(proot_cmd: list, stub_dir: str, secret_path: str, workspace: str, persist_dir: str) -> None:
+    """Mask a secret root without clobbering an active workspace nested inside it."""
+    norm_secret = os.path.normpath(secret_path)
+    if not os.path.exists(norm_secret):
+        return
+    if workspace == norm_secret or workspace.startswith(norm_secret + "/"):
+        try:
+            for entry in sorted(os.listdir(norm_secret)):
+                child = os.path.join(norm_secret, entry)
+                if workspace == child or workspace.startswith(child + "/"):
+                    bind_proot_secret_mask(proot_cmd, stub_dir, child, workspace, persist_dir)
+                elif os.path.abspath(child) != os.path.abspath(persist_dir):
+                    if os.path.isdir(child):
+                        proot_cmd.extend(["-b", f"{stub_dir}:{child}"])
+        except Exception:
+            pass
+        return
+    proot_cmd.extend(["-b", f"{stub_dir}:{norm_secret}"])
+
+
 def vet_command(cmd_args: list) -> tuple:
     cmd_str = extract_cmd_string(cmd_args)
     if PRIV_CMD_RE.search(cmd_str):
@@ -210,18 +253,23 @@ def vet_command(cmd_args: list) -> tuple:
 
 def build_preload(prefix: str, include_sandbox: bool = True) -> str:
     libs = []
+    seen_names = set()
     if include_sandbox:
         sbox_lib = os.path.join(prefix, "lib", "libagy_sandbox.so")
         if os.path.isfile(sbox_lib):
             libs.append(sbox_lib)
+            seen_names.add("libagy_sandbox.so")
     texec = os.path.join(prefix, "lib", "libtermux-exec.so")
     if os.path.isfile(texec):
         libs.append(texec)
+        seen_names.add("libtermux-exec.so")
     existing = os.environ.get("LD_PRELOAD", "")
     for item in existing.split(":"):
         item = item.strip()
-        if item and item not in libs and "liblse_compat.so" not in item and os.path.isfile(item):
+        bname = os.path.basename(item)
+        if item and bname not in seen_names and "liblse_compat.so" not in bname and os.path.isfile(item):
             libs.append(item)
+            seen_names.add(bname)
     return ":".join(libs)
 
 
@@ -294,12 +342,17 @@ def main() -> int:
         or os.getcwd()
     )
 
-    # Determine network policy: explicit flag > env > exebox local-proxy signal > sandbox.json
+    # Determine network policy: explicit flag > env > exebox synthetic offline proxy > sandbox.json
+    system_proxy = load_proxy_env(home)
+    http_proxy_val = os.environ.get("HTTP_PROXY", "")
+    is_user_system_proxy = bool(system_proxy.get("HTTP_PROXY") and system_proxy.get("HTTP_PROXY") == http_proxy_val)
     if args.net is not None:
         net_allowed = args.net
     elif os.environ.get("AGY_SANDBOX_NETWORK") in ("0", "1"):
         net_allowed = os.environ["AGY_SANDBOX_NETWORK"]
-    elif os.environ.get("EXEBOXESCAPE") and os.environ.get("HTTP_PROXY", "").startswith("http://127.0.0.1"):
+    elif os.environ.get("AGY_SANDBOX_EXEBOX_OFFLINE") == "1":
+        net_allowed = "0"
+    elif os.environ.get("EXEBOXESCAPE") and http_proxy_val.startswith("http://127.0.0.1") and not is_user_system_proxy:
         net_allowed = "0"
     else:
         net_allowed = "1" if cfg.get("allow_network", True) else "0"
@@ -350,7 +403,30 @@ def main() -> int:
         env["AGY_SANDBOX_RW_PATHS"] = args.rw
     if args.deny:
         env["AGY_SANDBOX_DENY_PATHS"] = args.deny
+    ca_bundle = os.path.join(home, "etc", "tls", "cert.pem")
+    if not (os.path.isfile(ca_bundle) and os.path.getsize(ca_bundle) > 0):
+        ca_bundle = os.path.join(prefix, "etc", "tls", "cert.pem")
+    if os.path.isfile(ca_bundle):
+        for k in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "PIP_CERT"):
+            env.setdefault(k, ca_bundle)
+    cert_dir = os.path.join(prefix, "etc", "tls", "certs")
+    if os.path.isdir(cert_dir):
+        env.setdefault("SSL_CERT_DIR", cert_dir)
+    user_cas = os.path.join(home, "etc", "tls", "user-cas.pem")
+    if os.path.isfile(user_cas) and os.path.getsize(user_cas) > 0:
+        env.setdefault("NODE_EXTRA_CA_CERTS", user_cas)
+
+    for k, v in system_proxy.items():
+        env.setdefault(k, v)
+    env.setdefault("NO_PROXY", "127.0.0.1,localhost,::1,.local")
+    env.setdefault("no_proxy", env["NO_PROXY"])
+    if os.environ.get("AGY_GODEBUG"):
+        env["GODEBUG"] = os.environ["AGY_GODEBUG"]
+    elif not env.get("GODEBUG") or env.get("GODEBUG") == "netdns=go":
+        env["GODEBUG"] = "netdns=cgo"
+
     env["TMPDIR"] = sandbox_tmp
+    env["PROOT_TMP_DIR"] = sandbox_tmp
     env["LD_LIBRARY_PATH"] = os.path.join(prefix, "lib")
     env["PATH"] = f"{os.path.join(prefix, 'bin')}:/system/bin"
     env["LD_PRELOAD"] = build_preload(prefix, include_sandbox=True)
@@ -389,6 +465,17 @@ def main() -> int:
     apply_hardening(cfg.get("rlimits", {}))
 
     if use_tier2:
+        proot_loader_bases = [prefix]
+        proot_real_prefix = os.path.dirname(os.path.dirname(os.path.realpath(proot_bin)))
+        if proot_real_prefix not in proot_loader_bases:
+            proot_loader_bases.append(proot_real_prefix)
+        for loader_env, loader_name in (("PROOT_LOADER", "loader"), ("PROOT_LOADER_32", "loader32")):
+            for base in proot_loader_bases:
+                cand = os.path.join(base, "libexec", "proot", loader_name)
+                if os.path.isfile(cand):
+                    env[loader_env] = cand
+                    break
+
         stub_dir = os.path.join(sandbox_tmp, ".empty_ro")
         os.makedirs(stub_dir, exist_ok=True)
         os.chmod(stub_dir, 0o500)
@@ -396,20 +483,32 @@ def main() -> int:
         proot_cmd = [
             proot_bin,
             "-w", normalize_android_path(os.getcwd()),
-            "-b", f"{workspace}:{workspace}",
             "-b", f"{sandbox_tmp}:/tmp",
             "-b", f"{prefix}:{prefix}",
         ]
         for sys_dir in ("/system", "/apex", "/vendor"):
             if os.path.isdir(sys_dir):
                 proot_cmd.extend(["-b", f"{sys_dir}:{sys_dir}"])
+
+        persist_dir = env["AGY_SANDBOX_PERSISTENT_DIR"]
         for secret in (".gemini", ".config", "runtime", ".ssh", ".gnupg"):
             target_secret = os.path.join(home, secret)
-            if os.path.exists(target_secret):
-                proot_cmd.extend(["-b", f"{stub_dir}:{target_secret}"])
-        persist_dir = env["AGY_SANDBOX_PERSISTENT_DIR"]
+            bind_proot_secret_mask(proot_cmd, stub_dir, target_secret, workspace, persist_dir)
+
+        proot_cmd.extend(["-b", f"{workspace}:{workspace}"])
         if os.path.isdir(persist_dir):
             proot_cmd.extend(["-b", f"{persist_dir}:{persist_dir}"])
+
+        for guest_path, candidates in (
+            ("/etc/resolv.conf", (os.path.join(home, "etc", "resolv.conf"), os.path.join(prefix, "etc", "resolv.conf"))),
+            ("/etc/hosts", (os.path.join(home, "etc", "hosts"), os.path.join(prefix, "etc", "hosts"))),
+            ("/etc/ssl/certs/ca-certificates.crt", (ca_bundle,)),
+            ("/etc/ssl/cert.pem", (ca_bundle,)),
+        ):
+            for src in candidates:
+                if src and os.path.isfile(src):
+                    proot_cmd.extend(["-b", f"{src}:{guest_path}"])
+                    break
 
         proot_cmd.extend(rest)
         os.execvpe(proot_bin, proot_cmd, env)

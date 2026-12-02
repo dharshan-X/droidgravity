@@ -90,6 +90,14 @@ class TestContext(unittest.TestCase):
         self.assertEqual(sub1, sub2)
         self.assertEqual(sub2, "/data/user/0/com.agy/files/runtime/bin/test")
 
+    def test_10_cli_role_and_noproxy(self):
+        env_core = env_builder.build_process_env(app_id="com.agy", role="core")
+        env_cli = env_builder.build_process_env(app_id="com.agy", role="cli")
+        self.assertEqual(env_core["GODEBUG"], "netdns=go")
+        self.assertEqual(env_cli["GODEBUG"], "netdns=cgo")
+        self.assertIn("127.0.0.1", env_cli["NO_PROXY"])
+        self.assertEqual(env_cli["NO_PROXY"], env_cli["no_proxy"])
+
 if __name__ == "__main__":
     unittest.main()
 
