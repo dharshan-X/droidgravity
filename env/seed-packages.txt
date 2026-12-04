@@ -1,0 +1,7 @@
+# Default developer CLI tools auto-seeded by SeedPackageInstaller in the background.
+ripgrep
+jq
+fd
+proot
+openssh
+openssh-sftp-server

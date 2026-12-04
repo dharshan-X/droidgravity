@@ -30,7 +30,22 @@
     theme = theme === 'light' ? 'light' : 'dark';
   }
 
+  var halloween = false;
+  if (theme === 'dark') {
+    try {
+      var v = (typeof window !== 'undefined' && window.Android && typeof window.Android.getThemeVariant === 'function')
+        ? window.Android.getThemeVariant()
+        : (typeof window !== 'undefined' ? window.__AG_THEME_VARIANT__ : '');
+      if (v === 'halloween') halloween = true;
+      else if (localStorage.getItem('ag_halloween_theme') === '1' || localStorage.getItem('theme-preset-dark') === 'Halloween') halloween = true;
+    } catch (e) {}
+  }
+
   document.documentElement.style.colorScheme = theme;
   document.documentElement.classList.add(theme);
+  if (halloween) {
+    document.documentElement.setAttribute('data-ag-halloween', '1');
+    document.documentElement.style.backgroundColor = '#120d1a';
+  }
 })();
 

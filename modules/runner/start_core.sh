@@ -98,6 +98,9 @@ if is_port_in_use "$PORT"; then
 fi
 
 export SSL_CERT_FILE="$RT/certs/ca-certificates.crt"
+[ -s "$HOME/etc/tls/cert.pem" ] && export SSL_CERT_FILE="$HOME/etc/tls/cert.pem"
+export CURL_CA_BUNDLE="$SSL_CERT_FILE"
+export GIT_SSL_CAINFO="$SSL_CERT_FILE"
 export PATH="$RT/bin:${PREFIX:-$HOME/usr}/bin:$PATH"
 export SHELL="$RT/bin/bash"
 export LANG="C.UTF-8"
@@ -105,6 +108,23 @@ export LC_ALL="C.UTF-8"
 export GODEBUG="netdns=go"
 export ANTIGRAVITY_VSCODE_HOST="1"
 export BROWSER="$RT/bin/xdg-open"
+[ -r "$HOME/etc/proxy.env" ] && . "$HOME/etc/proxy.env"
+export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,::1,.local}"
+export no_proxy="${no_proxy:-$NO_PROXY}"
+
+# Ensure "etc//resolv.conf" resolves relative to $HOME regardless of caller cwd
+mkdir -p "$HOME/etc" "$RT/etc"
+if [ -s "$HOME/etc/resolv.conf" ]; then
+    cp -f "$HOME/etc/resolv.conf" "$RT/etc/resolv.conf" 2>/dev/null || true
+elif [ -s "$RT/etc/resolv.conf" ]; then
+    cp -f "$RT/etc/resolv.conf" "$HOME/etc/resolv.conf"
+fi
+if [ -s "$HOME/etc/hosts" ]; then
+    cp -f "$HOME/etc/hosts" "$RT/etc/hosts" 2>/dev/null || true
+elif [ -s "$RT/etc/hosts" ]; then
+    cp -f "$RT/etc/hosts" "$HOME/etc/hosts"
+fi
+cd "$HOME"
 
 # Bionic LD_LIBRARY_PATH for host python3/tools
 export LD_LIBRARY_PATH="${PREFIX:-$HOME/usr}/lib"

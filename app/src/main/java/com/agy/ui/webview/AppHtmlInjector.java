@@ -18,8 +18,8 @@ public final class AppHtmlInjector {
             + "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
             + "style-src 'self' 'unsafe-inline' https:; "
             + "img-src 'self' https: data: blob:; font-src 'self' https: data:; "
-            + "connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; "
-            + "frame-src https: http://localhost:* http://127.0.0.1:* data: blob:; "
+            + "connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* http://[::1]:* ws://localhost:* ws://127.0.0.1:* ws://[::1]:*; "
+            + "frame-src https: http://localhost:* http://127.0.0.1:* http://[::1]:* data: blob:; "
             + "worker-src 'self' blob:; object-src 'none'; base-uri 'self'";
 
     private AppHtmlInjector() {
@@ -44,10 +44,12 @@ public final class AppHtmlInjector {
                             : (theme != null && theme.mode() == com.agy.theme.ThemeColors.MODE_LIGHT ? "light" : "system")) + ";"
                     + "window.__AG_RESOLVED_THEME__="
                     + JSONObject.quote(theme != null ? theme.getTheme() : "light") + ";"
+                    + "window.__AG_THEME_VARIANT__="
+                    + JSONObject.quote(theme != null ? theme.getThemeVariant() : "") + ";"
                     + "window.__AG_NATIVE_BRIDGE_TOKEN__="
                     + JSONObject.quote(bridge.getBlobBridgeToken()) + ";"
                     + "window.AndroidBridge=window.Android;"
-                    + "window.dialog={showOpenDialog:function(){return new Promise(function(resolve){window.__onDirectoryPicked=function(path){resolve(path);};if(window.Android&&typeof window.Android.openDirectoryPicker==='function'){window.Android.openDirectoryPicker();}else{resolve(null);}});}};"
+                    + "window.dialog={showOpenDialog:function(){return new Promise(function(resolve){if(window.__agPendingDialogPath){var p=window.__agPendingDialogPath;window.__agPendingDialogPath=null;resolve(p);return;}window.__onDirectoryPicked=function(path){resolve(path);};if(window.Android&&typeof window.Android.openDirectoryPicker==='function'){window.Android.openDirectoryPicker();}else{resolve(null);}});}};"
                     + "})();</script>"
                     // Signals first paint back to native (AndroidBridge.onUiReady)
                     // so the splash is dismissed on real content, not a timer.

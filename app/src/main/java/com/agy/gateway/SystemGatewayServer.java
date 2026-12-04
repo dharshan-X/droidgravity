@@ -152,6 +152,8 @@ public final class SystemGatewayServer {
                 JSONObject crash = CrashRecorder.getLatestCrash();
                 responseJson.put("ok", true);
                 responseJson.put("crash", crash != null ? crash : JSONObject.NULL);
+            } else if (path.startsWith("/gateway/sandbox")) {
+                responseJson = dispatcher.getSandboxAuditJson(50);
             } else if ("POST".equals(method) && path.startsWith("/gateway")) {
                 String bodyStr = "";
                 if (contentLength > 0) {

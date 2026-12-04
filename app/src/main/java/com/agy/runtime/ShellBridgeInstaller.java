@@ -35,7 +35,7 @@ public final class ShellBridgeInstaller {
     /** Records which prefix the bulk bridges were generated for. Bump when the
      *  bridge script format changes so a warm launch regenerates them once. */
     private static final String BRIDGE_MARKER = ".agy-bridges";
-    private static final int BRIDGE_FORMAT = 2;
+    private static final int BRIDGE_FORMAT = 4;
 
     private ShellBridgeInstaller() {
     }
@@ -228,27 +228,85 @@ public final class ShellBridgeInstaller {
      */
     private static void writeBridge(File bridge, File prefix, String target, String appId) {
         String p = ShellQuote.quote(prefix.getAbsolutePath());
+        File filesDir = prefix.getParentFile();
+        String filesQuoted = ShellQuote.quote(filesDir != null ? filesDir.getAbsolutePath() : "");
         StringBuilder sb = new StringBuilder();
         sb.append("#!/system/bin/sh\n");
         sb.append("# AGY bridge -> bionic $PREFIX/bin/").append(target).append('\n');
         sb.append("PREFIX=").append(p).append('\n');
         sb.append("AGY_APPLICATION_ID=").append(ShellQuote.quote(appId)).append('\n');
         sb.append("export PREFIX AGY_APPLICATION_ID\n");
-        sb.append("if [ -f \"$PREFIX/lib/libtermux-exec.so\" ]; then\n");
-        sb.append("  export LD_PRELOAD=\"$PREFIX/lib/libtermux-exec.so\"\n");
+        sb.append("export TERMUX__PREFIX=\"$PREFIX\"\n");
+        sb.append("export TERMUX__ROOTFS=\"/\"\n");
+        if (filesDir != null) {
+            sb.append("export TERMUX_APP__DATA_DIR=").append(filesQuoted).append('\n');
+        }
+        sb.append("_AGY_PRELOAD=\"\"\n");
+        sb.append("[ -f \"$PREFIX/lib/libagy_sandbox.so\" ] && _AGY_PRELOAD=\"$PREFIX/lib/libagy_sandbox.so\"\n");
+        sb.append("[ -f \"$PREFIX/lib/libtermux-exec.so\" ] && _AGY_PRELOAD=\"${_AGY_PRELOAD:+$_AGY_PRELOAD:}$PREFIX/lib/libtermux-exec.so\"\n");
+        sb.append("if [ -n \"$_AGY_PRELOAD\" ]; then\n");
+        sb.append("  export LD_PRELOAD=\"$_AGY_PRELOAD\"\n");
         sb.append("else\n");
         sb.append("  unset LD_PRELOAD\n");
         sb.append("fi\n");
+        sb.append("unset _AGY_PRELOAD\n");
         sb.append("export LD_LIBRARY_PATH=\"$PREFIX/lib\"\n");
         sb.append("export PATH=\"$PREFIX/bin:/system/bin\"\n");
         sb.append("export OPENSSL_CONF=\"$PREFIX/etc/tls/openssl.cnf\"\n");
-        sb.append("export SSL_CERT_FILE=\"$PREFIX/etc/tls/cert.pem\"\n");
-        sb.append("export CURL_CA_BUNDLE=\"$PREFIX/etc/tls/cert.pem\"\n");
+        sb.append("_AGY_HOME=\"${HOME:-${TERMUX_APP__DATA_DIR:-}}\"\n");
+        sb.append("_AGY_CA=\"$PREFIX/etc/tls/cert.pem\"\n");
+        sb.append("[ -n \"$_AGY_HOME\" ] && [ -s \"$_AGY_HOME/etc/tls/cert.pem\" ] && _AGY_CA=\"$_AGY_HOME/etc/tls/cert.pem\"\n");
+        sb.append("export SSL_CERT_FILE=\"$_AGY_CA\"\n");
+        sb.append("export CURL_CA_BUNDLE=\"$_AGY_CA\"\n");
+        sb.append("export GIT_SSL_CAINFO=\"$_AGY_CA\"\n");
+        sb.append("export REQUESTS_CA_BUNDLE=\"$_AGY_CA\"\n");
+        sb.append("export PIP_CERT=\"$_AGY_CA\"\n");
+        sb.append("[ -d \"$PREFIX/etc/tls/certs\" ] && export SSL_CERT_DIR=\"$PREFIX/etc/tls/certs\"\n");
+        sb.append("if [ -n \"$_AGY_HOME\" ] && [ -s \"$_AGY_HOME/etc/tls/user-cas.pem\" ]; then\n");
+        sb.append("  export NODE_EXTRA_CA_CERTS=\"$_AGY_HOME/etc/tls/user-cas.pem\"\n");
+        sb.append("fi\n");
+        sb.append("if [ -n \"$_AGY_HOME\" ] && [ -r \"$_AGY_HOME/etc/proxy.env\" ]; then\n");
+        sb.append("  . \"$_AGY_HOME/etc/proxy.env\"\n");
+        sb.append("fi\n");
+        sb.append("export NO_PROXY=\"${NO_PROXY:-127.0.0.1,localhost,::1,.local}\"\n");
+        sb.append("export no_proxy=\"${no_proxy:-$NO_PROXY}\"\n");
+        sb.append("if [ -n \"${AGY_GODEBUG:-}\" ]; then\n");
+        sb.append("  export GODEBUG=\"$AGY_GODEBUG\"\n");
+        sb.append("elif [ -z \"${GODEBUG:-}\" ] || [ \"${GODEBUG:-}\" = \"netdns=go\" ]; then\n");
+        sb.append("  export GODEBUG=\"netdns=cgo\"\n");
+        sb.append("fi\n");
+        sb.append("unset _AGY_HOME _AGY_CA\n");
         sb.append("export GIT_CONFIG_NOSYSTEM=1\n");
         sb.append("export GIT_ATTR_NOSYSTEM=1\n");
         sb.append("export GIT_TEMPLATE_DIR=\"$PREFIX/share/git-core/templates\"\n");
         sb.append("export GIT_EXEC_PATH=\"$PREFIX/libexec/git-core\"\n");
-        sb.append("export PAGER=\"cat\"\n");
+        sb.append("export PAGER=\"less -R\"\n");
+        sb.append("[ -d \"$PREFIX/share/terminfo\" ] && export TERMINFO=\"$PREFIX/share/terminfo\"\n");
+        sb.append("[ -f \"$PREFIX/etc/inputrc\" ] && export INPUTRC=\"$PREFIX/etc/inputrc\"\n");
+        if ("bash".equals(target) || "sh".equals(target)) {
+            sb.append("_AGY_HAS_RC_ARG=0\n");
+            sb.append("for _a in \"$@\"; do\n");
+            sb.append("  case \"$_a\" in\n");
+            sb.append("    -c|--rcfile|--norc|-l|--login) _AGY_HAS_RC_ARG=1; break ;;\n");
+            sb.append("  esac\n");
+            sb.append("done\n");
+            sb.append("if { [ -n \"${EXEBOXESCAPE:-}\" ] || [ \"${AGY_SANDBOX_ACTIVE:-0}\" = \"1\" ]; } && [ \"${AGY_SANDBOX_BYPASS:-0}\" != \"1\" ] && [ \"${AGY_SANDBOX_IN_WRAPPER:-0}\" != \"1\" ] && [ -x \"$PREFIX/bin/agy-sandbox\" ]; then\n");
+            sb.append("  export AGY_SANDBOX_IN_WRAPPER=1\n");
+            sb.append("  if [ -x \"$PREFIX/bin/").append(target).append("\" ]; then\n");
+            sb.append("    if [ \"$_AGY_HAS_RC_ARG\" -eq 0 ] && [ ! -f \"${HOME:-}/.bashrc\" ] && [ -f \"$PREFIX/etc/bash.bashrc\" ]; then\n");
+            sb.append("      exec \"$PREFIX/bin/agy-sandbox\" -- \"$PREFIX/bin/").append(target).append("\" --rcfile \"$PREFIX/etc/bash.bashrc\" \"$@\"\n");
+            sb.append("    fi\n");
+            sb.append("    exec \"$PREFIX/bin/agy-sandbox\" -- \"$PREFIX/bin/").append(target).append("\" \"$@\"\n");
+            sb.append("  fi\n");
+            sb.append("  exec \"$PREFIX/bin/agy-sandbox\" -- /system/bin/sh \"$@\"\n");
+            sb.append("fi\n");
+            sb.append("if [ -x \"$PREFIX/bin/").append(target).append("\" ]; then\n");
+            sb.append("  if [ \"$_AGY_HAS_RC_ARG\" -eq 0 ] && [ ! -f \"${HOME:-}/.bashrc\" ] && [ -f \"$PREFIX/etc/bash.bashrc\" ]; then\n");
+            sb.append("    exec \"$PREFIX/bin/").append(target).append("\" --rcfile \"$PREFIX/etc/bash.bashrc\" \"$@\"\n");
+            sb.append("  fi\n");
+            sb.append("  exec \"$PREFIX/bin/").append(target).append("\" \"$@\"\n");
+            sb.append("fi\n");
+        }
         sb.append("if [ -x \"$PREFIX/bin/").append(target).append("\" ]; then\n");
         sb.append("  exec \"$PREFIX/bin/").append(target).append("\" \"$@\"\n");
         sb.append("else\n");

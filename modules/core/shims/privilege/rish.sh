@@ -1,5 +1,9 @@
 #!/system/bin/sh
 # AGY Rish shim: Shizuku ADB shell privileged execution wrapper.
+if [ "${AGY_SANDBOX_ACTIVE:-0}" = "1" ] && [ "${AGY_SANDBOX_BYPASS:-0}" != "1" ]; then
+  echo "[AGY-SANDBOX BLOCKED] rish is disabled inside sandbox. Re-run with BypassSandbox or user approval to elevate." >&2
+  exit 126
+fi
 BASEDIR=$(dirname "$0")
 DEX="$BASEDIR"/rish_shizuku.dex
 

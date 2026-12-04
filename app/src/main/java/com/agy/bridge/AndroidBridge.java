@@ -90,6 +90,16 @@ public final class AndroidBridge {
     }
 
     @JavascriptInterface
+    public void setThemeVariant(String variant) {
+        themeBridge.setThemeVariant(variant);
+    }
+
+    @JavascriptInterface
+    public String getThemeVariant() {
+        return themeBridge.getThemeVariant();
+    }
+
+    @JavascriptInterface
     public boolean isDesktopMode() {
         return ui.isDesktopMode();
     }
@@ -97,6 +107,100 @@ public final class AndroidBridge {
     @JavascriptInterface
     public void setDesktopMode(boolean enabled) {
         ui.setDesktopMode(enabled);
+    }
+
+    @JavascriptInterface
+    public boolean isStrictSandbox() {
+        return ui.isStrictSandbox(appContext);
+    }
+
+    @JavascriptInterface
+    public void setStrictSandbox(boolean enabled) {
+        ui.setStrictSandbox(appContext, enabled);
+    }
+
+    @JavascriptInterface
+    public String getSandboxStatus() {
+        return ui.getSandboxStatusJson(appContext);
+    }
+
+    @JavascriptInterface
+    public boolean isSshHostEnabled() {
+        return ui.isSshHostEnabled(appContext);
+    }
+
+    @JavascriptInterface
+    public String setSshHostEnabled(String token, boolean enabled) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"unauthorized\"}";
+        }
+        return ui.setSshHostEnabled(appContext, enabled);
+    }
+
+    @JavascriptInterface
+    public String getSshHostStatus(String token) {
+        boolean authorized = matchesNativeBridgeToken(token);
+        return ui.getSshHostStatusJson(appContext, authorized);
+    }
+
+    @JavascriptInterface
+    public void sshRemoteCall(String token, final String callId, final String requestJson) {
+        final String qId = org.json.JSONObject.quote(callId == null ? "" : callId);
+        if (!matchesNativeBridgeToken(token)) {
+            ui.evaluateJs("window.__agSshRemoteResolve&&window.__agSshRemoteResolve("
+                    + qId + ",{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"unauthorized\"});");
+            return;
+        }
+        org.json.JSONObject req;
+        try {
+            req = (requestJson != null && !requestJson.trim().isEmpty())
+                    ? new org.json.JSONObject(requestJson)
+                    : new org.json.JSONObject();
+        } catch (Exception e) {
+            ui.evaluateJs("window.__agSshRemoteResolve&&window.__agSshRemoteResolve("
+                    + qId + ",{\"ok\":false,\"code\":\"BAD_REQUEST\",\"error\":\"invalid json\"});");
+            return;
+        }
+        com.agy.ssh.SshHostManager.getInstance(appContext).handleRemoteActionAsync(req,
+                new com.agy.ssh.SshHostManager.RemoteCallback() {
+                    @Override
+                    public void onComplete(org.json.JSONObject result) {
+                        String payload = result != null ? result.toString() : "{\"ok\":false}";
+                        ui.evaluateJs("window.__agSshRemoteResolve&&window.__agSshRemoteResolve("
+                                + qId + "," + payload + ");");
+                    }
+                });
+    }
+
+    @JavascriptInterface
+    public String readClipboard(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "";
+        }
+        try {
+            org.json.JSONObject req = new org.json.JSONObject();
+            req.put("action", "get");
+            org.json.JSONObject resp = new com.agy.gateway.handlers.ClipboardHandler(appContext).handle(req);
+            return resp.optString("text", "");
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    @JavascriptInterface
+    public boolean writeClipboard(String token, String text) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        try {
+            org.json.JSONObject req = new org.json.JSONObject();
+            req.put("action", "set");
+            req.put("text", text != null ? text : "");
+            org.json.JSONObject resp = new com.agy.gateway.handlers.ClipboardHandler(appContext).handle(req);
+            return resp.optBoolean("ok", false);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     // Native-only helpers used while preparing the trusted app document.

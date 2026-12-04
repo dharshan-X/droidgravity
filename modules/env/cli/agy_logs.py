@@ -53,6 +53,7 @@ GATEWAY_BASE = get_gateway_base()
 GATEWAY_LOGS_URL = f"{GATEWAY_BASE}/logs"
 GATEWAY_COMMANDS_URL = f"{GATEWAY_BASE}/commands"
 GATEWAY_CRASH_URL = f"{GATEWAY_BASE}/crash"
+GATEWAY_SANDBOX_URL = f"{GATEWAY_BASE}/sandbox"
 
 # ANSI Colors
 CLR_RESET = "\033[0m"
@@ -297,7 +298,83 @@ def show_command_detail(cmd_id, as_json=False):
     print(f"{CLR_CYAN}=========================================={CLR_RESET}\n")
 
 
+def _find_sandbox_log():
+    candidates = []
+    home = os.environ.get("HOME")
+    if home:
+        candidates.append(os.path.join(home, "logs", "sandbox.jsonl"))
+    try:
+        from context import path_resolver
+        app_root = path_resolver.load_paths().get("app_root")
+        if app_root:
+            candidates.append(os.path.join(app_root, "logs", "sandbox.jsonl"))
+    except Exception:
+        pass
+    candidates.extend([
+        "/data/user/0/com.agy.dev/files/logs/sandbox.jsonl",
+        "/data/user/0/com.agy/files/logs/sandbox.jsonl"
+    ])
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return candidates[0] if candidates else "/data/user/0/com.agy/files/logs/sandbox.jsonl"
+
+
+def show_sandbox(limit=30, blocked_only=False, as_json=False):
+    data = fetch_from_gateway(GATEWAY_SANDBOX_URL)
+    events = data.get("events") if data else None
+    config = data.get("config") if data else None
+
+    if events is None:
+        log_file = _find_sandbox_log()
+        events = []
+        if os.path.isfile(log_file):
+            try:
+                with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try:
+                                events.append(json.loads(line))
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
+    if blocked_only:
+        events = [e for e in events if e.get("action") == "blocked"]
+    events = events[-limit:]
+
+    if as_json:
+        print(json.dumps({"events": events, "config": config or {}}, indent=2))
+        return
+
+    if config:
+        mode = "Tier 2 (proot)" if config.get("strict_proot") else "Tier 1 (LD_PRELOAD + policy)"
+        print(f"{CLR_CYAN}Sandbox Mode:{CLR_RESET} {mode} | allow_network={config.get('allow_network', True)}")
+
+    if not events:
+        print("[INFO] No sandbox audit events recorded.")
+        return
+
+    print(f"\n{CLR_BLUE}=== Sandbox Audit Events ({len(events)}) ==={CLR_RESET}")
+    for e in events:
+        ts = e.get("ts", 0)
+        t_str = datetime.fromtimestamp(ts / 1000).strftime("%H:%M:%S") if ts > 0 else "--:--:--"
+        act = e.get("action", "?")
+        col = CLR_RED if act == "blocked" else CLR_YELLOW
+        print(
+            f"{CLR_GRAY}[{t_str}]{CLR_RESET} {col}[{act.upper():7s}]{CLR_RESET} "
+            f"T{e.get('tier', '?')} {e.get('source', '')} {e.get('op', '')}: "
+            f"{e.get('target', '')} ({e.get('reason', '')})"
+        )
+
+
 def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] == "sandbox":
+        argv = ["--sandbox"] + argv[1:]
+
     parser = argparse.ArgumentParser(description="Antigravity Execution Log Inspector")
     parser.add_argument("--tail", "-n", type=int, default=30, help="Number of recent log entries to show")
     parser.add_argument("--channel", help="Filter by channel (e.g. core, supervisor, gateway)")
@@ -305,9 +382,15 @@ def main():
     parser.add_argument("--commands", "-c", action="store_true", help="Display recent command executions and responses")
     parser.add_argument("--cmd-id", help="Display full details and responses for a specific command ID")
     parser.add_argument("--crash", action="store_true", help="Display details of the most recent crash")
+    parser.add_argument("--sandbox", action="store_true", help="Display sandbox audit log events")
+    parser.add_argument("--blocked-only", action="store_true", help="Filter sandbox events to blocked actions only")
     parser.add_argument("--json", action="store_true", help="Output in raw JSON format")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.sandbox:
+        show_sandbox(args.tail, args.blocked_only, args.json)
+        return
 
     if args.commands:
         show_commands(args.tail, args.json)

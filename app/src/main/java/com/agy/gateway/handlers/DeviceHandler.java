@@ -3,8 +3,6 @@ package com.agy.gateway.handlers;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.net.ConnectivityManager;
-import android.net.NetworkInfo;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
@@ -13,12 +11,16 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.widget.Toast;
 
+import com.agy.net.CaBundleSync;
+import com.agy.net.DnsCollector;
+import com.agy.runtime.NetworkConfigWriter;
+
 import org.json.JSONObject;
 
 import java.io.File;
 
 /**
- * Handles device-level telemetry, haptic feedback, and toast notifications.
+ * Handles device-level telemetry, network state inspection, haptic feedback, and toast notifications.
  */
 public final class DeviceHandler {
 
@@ -47,16 +49,10 @@ public final class DeviceHandler {
                 resp.put("charging", charging);
             }
 
-            // Network
-            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm != null) {
-                NetworkInfo net = cm.getActiveNetworkInfo();
-                if (net != null && net.isConnected()) {
-                    resp.put("network", net.getTypeName().toLowerCase());
-                } else {
-                    resp.put("network", "offline");
-                }
-            }
+            // Network (modern NetworkCapabilities + LinkProperties)
+            DnsCollector.NetworkSnapshot snap = DnsCollector.collectSnapshot(context);
+            resp.put("network", snap.transport);
+            resp.put("network_details", NetworkConfigWriter.toJson(snap, null));
 
             // Storage
             File filesDir = context.getFilesDir();
@@ -65,6 +61,26 @@ public final class DeviceHandler {
             // Memory
             Runtime rt = Runtime.getRuntime();
             resp.put("memory_free_mb", (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) / (1024 * 1024));
+        } catch (Exception e) {
+            try {
+                resp.put("ok", false);
+                resp.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return resp;
+    }
+
+    public JSONObject handleNetworkStatus(boolean refresh) {
+        JSONObject resp = new JSONObject();
+        try {
+            if (refresh) {
+                NetworkConfigWriter.write(context);
+            }
+            DnsCollector.NetworkSnapshot snap = DnsCollector.collectSnapshot(context);
+            CaBundleSync.SyncResult caResult = CaBundleSync.sync(context);
+            resp = NetworkConfigWriter.toJson(snap, caResult);
+            resp.put("ok", true);
+            resp.put("refreshed", refresh);
         } catch (Exception e) {
             try {
                 resp.put("ok", false);

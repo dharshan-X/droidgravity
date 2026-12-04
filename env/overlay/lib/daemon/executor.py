@@ -136,19 +136,34 @@ def _run_task_worker(task):
         env["AGY_PROJECT_DIR"] = project
 
     cwd = project if (project and os.path.isdir(project)) else "/data/user/0/com.agy/files"
+    sandbox_bin = os.path.join(PREFIX, "bin", "agy-sandbox")
+    shell_bin = BASH_BIN if os.path.isfile(BASH_BIN) else "/system/bin/sh"
+    use_sandbox = (task.get("sandbox", True) is not False) and os.path.isfile(sandbox_bin) and os.access(sandbox_bin, os.X_OK)
 
     try:
-        res = subprocess.run(
-            command,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=task.get("timeout_sec", 600),
-            env=env,
-            cwd=cwd,
-            executable=BASH_BIN if os.path.isfile(BASH_BIN) else "/system/bin/sh"
-        )
+        if use_sandbox:
+            res = subprocess.run(
+                [sandbox_bin, "--tier", "1", "--source", "daemon", "--workspace", cwd, "--", shell_bin, "-c", command],
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=task.get("timeout_sec", 600),
+                env=env,
+                cwd=cwd,
+            )
+        else:
+            res = subprocess.run(
+                command,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=task.get("timeout_sec", 600),
+                env=env,
+                cwd=cwd,
+                executable=shell_bin,
+            )
         success = (res.returncode == 0)
         output = res.stdout.strip()
     except subprocess.TimeoutExpired:

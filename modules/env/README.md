@@ -66,7 +66,8 @@ modules/env/
 │   └── env_builder.py           # Конструктор изолированного окружения процессов
 ├── diagnostics/
 │   ├── preflight.py             # Префлайт-чекер архитектуры (ARM64), прав и памяти
-│   └── port_checker.py          # Проверка доступности локальных TCP-портов
+│   ├── port_checker.py          # Проверка доступности локальных TCP-портов
+│   └── network_check.py         # Диагностика resolv.conf, CA-бандла, proxy/NO_PROXY и DNS
 ├── logging/
 │   ├── log.py                   # Легковесный цветной ANSI + JSONL логгер
 │   └── flight_recorder.py       # Генератор аварийных JSON-снимков (crash dump)
@@ -76,8 +77,8 @@ modules/env/
 ├── cmd/
 │   └── runner.py                # Телеметрический движок выполнения команд
 ├── cli/
-│   ├── agy_system.py            # CLI-контроллер Android Gateway (notify, open, wakelock)
-│   └── agy_logs.py              # CLI-инспектор логов, истории команд и сбоев
+│   ├── agy_system.py            # CLI-контроллер Android Gateway (notify, open, wakelock, net, ssh)
+│   └── agy_logs.py              # CLI-инспектор логов, истории команд, сбоев и sandbox-аудита (`agy-logs sandbox`)
 └── tests/
     ├── run_all.sh               # Главный скрипт синтаксической и модульной проверки
     ├── test_context.py          # Тесты резолвера путей и сборки env
@@ -269,9 +270,11 @@ python3 modules/env/cli/agy_system.py open "https://github.com"
 python3 modules/env/cli/agy_system.py wakelock on --tag "long_job"
 python3 modules/env/cli/agy_system.py wakelock off --tag "long_job"
 
-# 4. Диагностика хоста Android:
+# 4. Диагностика хоста Android и сети:
 python3 modules/env/cli/agy_system.py info
 python3 modules/env/cli/agy_system.py --json info
+python3 modules/env/cli/agy_system.py net --check --live
+python3 modules/env/cli/agy_system.py --json net --refresh --check
 
 # 5. Буфер обмена:
 echo "секретный токен" | python3 modules/env/cli/agy_system.py clipboard set
@@ -314,11 +317,11 @@ bash modules/env/tests/run_all.sh
 ### Состав тестового набора
 | Тестовый файл | Компонент | Проверяемый сценарий |
 | :--- | :--- | :--- |
-| `test_context.py` | `path_resolver`, `env_builder` | 9 тестов: резолв путей, subpath с ведущим слэшем, переменные `HOME`, `PREFIX`, `TMPDIR`, `GIT_CONFIG_NOSYSTEM`, динамический `AGY_APPLICATION_ID`, `DEV_MODE` и переопределение `app_id`. |
-| `test_diagnostics.py` | `preflight`, `port_checker` | 3 теста: проверка текущей ФС, дефолтный префлайт без аргументов, валидация свободных TCP loopback портов. |
+| `test_context.py` | `path_resolver`, `env_builder` | 10 тестов: резолв путей, subpath с ведущим слэшем, `role=core` vs `role=cli` (`netdns=cgo`), `NO_PROXY`, переменные `HOME`, `PREFIX`, `TMPDIR`, `GIT_CONFIG_NOSYSTEM`, динамический `AGY_APPLICATION_ID`, `DEV_MODE` и переопределение `app_id`. |
+| `test_diagnostics.py` | `preflight`, `port_checker`, `network_check` | 4 теста: проверка текущей ФС, дефолтный префлайт без аргументов, валидация свободных TCP loopback портов, проверка синхронизации `resolv.conf`/CA/NO_PROXY. |
 | `test_logging.py` | `log`, `flight_recorder` | 2 теста: запись структурированного JSONL потока, генерация снимка аварии со сбором метаданных платформы и диска. |
-| `test_bridge.py` | `client`, `commands` | 5 тестов: авто-fallback шлюза в оффлайн-режиме, форматирование URL, wakelock, интроспекция `typing.get_type_hints()` и валидация всех методов команд. |
-| `test_cli.py` | `agy_system`, `agy_logs` | 6 тестов: вызов справки CLI, парсинг системной информации в JSON, проверка отчетов о сбоях, чтение буфера в JSON, аудит команд через `--commands`. |
+| `test_bridge.py` | `client`, `commands` | 7 тестов: авто-fallback шлюза в оффлайн-режиме, обход `HTTP_PROXY` для loopback IPC, форматирование URL, wakelock, `network_status`, SSH / SSH-remote RPC (`ssh_*`, `ssh_remote_*`), интроспекция `typing.get_type_hints()` и валидация методов. |
+| `test_cli.py` | `agy_system`, `agy_logs` | 8 тестов: вызов справки CLI (включая подкоманду `ssh`), парсинг системной информации, `net --check` и `ssh status` в JSON, проверка отчетов о сбоях, чтение буфера в JSON, аудит команд и `sandbox`. |
 
 ---
 

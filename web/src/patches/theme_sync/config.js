@@ -24,6 +24,7 @@ if (hostTheme !== 'light' && hostTheme !== 'dark') {
 var state = {
   installed: false,
   last: null,
+  halloweenOverride: null,
   notifications: 0,
   observer: null,
   storageBound: false,

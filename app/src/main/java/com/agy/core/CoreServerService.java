@@ -66,6 +66,7 @@ public final class CoreServerService extends Service {
         supervisor.start();
 
         startBackgroundDaemon();
+        com.agy.ssh.SshHostManager.getInstance(this).startIfEnabledAsync();
     }
 
     private void startBackgroundDaemon() {
@@ -137,6 +138,7 @@ public final class CoreServerService extends Service {
 
     @Override
     public void onDestroy() {
+        com.agy.ssh.SshHostManager.getInstance(this).stopFastAsync();
         stopBackgroundDaemon();
         if (cdpProxyServer != null) {
             cdpProxyServer.stop();
@@ -170,6 +172,7 @@ public final class CoreServerService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        com.agy.ssh.SshHostManager.getInstance(this).ensureRunningIfEnabledAsync();
         return START_STICKY;
     }
 

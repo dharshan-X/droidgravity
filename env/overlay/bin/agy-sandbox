@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""
+agy-sandbox - Two-tier Android-native sandbox launcher & policy engine.
+
+Tier 1 (Default): PR_SET_NO_NEW_PRIVS + setrlimit + pre-exec vetting +
+                  libagy_sandbox.so (LD_PRELOAD path/privilege/network guard).
+Tier 2 (Strict):  proot filesystem masking + isolated /tmp + libagy_sandbox.so.
+"""
+import argparse
+import ctypes
+import json
+import os
+import re
+import resource
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+PR_SET_NO_NEW_PRIVS = 38
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
+PRIV_CMD_RE = re.compile(
+    r"(?:^|[;&|(\n`]\s*|(?:exec|command|env|nohup|timeout\s+\S+)\s+)"
+    r"(?:(?:[A-Za-z0-9_./-]+/)?(?:rish|su|sudo|termux-am)|/system/bin/(?:am|pm))\b"
+)
+
+SECRET_CMD_RE = re.compile(
+    r"(?:\$HOME|~|/data/(?:user/0|data)/[^/\s]+/files)/(?:\.gemini/(?!antigravity/persistent_terminals)|\.config(?:/|$)|runtime(?:/|$)|\.ssh(?:/|$)|\.gnupg(?:/|$)|\.termux_authinfo(?:/|$)|etc/ssh(?:/|$))"
+)
+
+
+def resolve_prefix() -> str:
+    pref = os.environ.get("PREFIX") or os.environ.get("TERMUX__PREFIX")
+    if pref and os.path.isdir(pref):
+        return os.path.normpath(pref)
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    return os.path.dirname(script_dir)
+
+
+def resolve_home(prefix: str) -> str:
+    home = os.environ.get("AGY_SANDBOX_HOME") or os.environ.get("HOME")
+    if home and os.path.isdir(home):
+        return os.path.normpath(home)
+    return os.path.dirname(prefix)
+
+
+def normalize_android_path(path: str) -> str:
+    norm = os.path.normpath(os.path.abspath(path))
+    if norm == "/sdcard" or norm.startswith("/sdcard/"):
+        return "/storage/emulated/0" + norm[7:]
+    return norm
+
+
+def load_sandbox_config(home: str) -> dict:
+    cfg_path = os.path.join(home, ".gemini", "antigravity-app", "sandbox.json")
+    cfg = {
+        "strict_proot": False,
+        "allow_network": True,
+        "rlimits": {"nofile": 4096, "fsize_mb": 512, "nproc": 256},
+    }
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                cfg.update(data)
+        except Exception:
+            pass
+    return cfg
+
+
+def append_audit(log_path: str, record: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        if os.path.isfile(log_path) and os.path.getsize(log_path) > MAX_LOG_BYTES:
+            rotated = log_path + ".1"
+            try:
+                os.replace(log_path, rotated)
+            except Exception:
+                pass
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def is_static_elf(executable_path: str) -> bool:
+    """Return True if path is an ELF binary with no PT_INTERP dynamic linker."""
+    if not executable_path or not os.path.isfile(executable_path):
+        return False
+    try:
+        with open(executable_path, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 64 or hdr[:4] != b"\x7fELF" or hdr[4] != 2:
+                return False
+            e_phoff = struct.unpack_from("<Q", hdr, 32)[0]
+            e_phentsize = struct.unpack_from("<H", hdr, 54)[0]
+            e_phnum = struct.unpack_from("<H", hdr, 56)[0]
+            if e_phoff == 0 or e_phnum == 0 or e_phentsize < 56:
+                return False
+            f.seek(e_phoff)
+            for _ in range(e_phnum):
+                ph = f.read(e_phentsize)
+                if len(ph) < 4:
+                    break
+                p_type = struct.unpack_from("<I", ph, 0)[0]
+                if p_type == 3:  # PT_INTERP
+                    return False
+            return True
+    except Exception:
+        return False
+
+
+def ensure_proot(prefix: str, allow_install: bool = True) -> str:
+    proot_bin = os.path.join(prefix, "bin", "proot")
+    if os.path.isfile(proot_bin) and os.access(proot_bin, os.X_OK):
+        return proot_bin
+    if not allow_install:
+        return ""
+
+    pkg_bin = os.path.join(prefix, "bin", "pkg")
+    if not os.path.isfile(pkg_bin):
+        return ""
+
+    tmp_dir = os.path.join(prefix, "tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    lock_dir = os.path.join(tmp_dir, "agy-proot-install.lock")
+    try:
+        os.mkdir(lock_dir)
+    except FileExistsError:
+        for _ in range(40):
+            if not os.path.isdir(lock_dir) or os.access(proot_bin, os.X_OK):
+                break
+            time.sleep(0.25)
+        return proot_bin if os.access(proot_bin, os.X_OK) else ""
+
+    try:
+        env = os.environ.copy()
+        env["PREFIX"] = prefix
+        env["PATH"] = f"{os.path.join(prefix, 'bin')}:/system/bin"
+        env["LD_LIBRARY_PATH"] = os.path.join(prefix, "lib")
+        idx_dir = os.path.join(prefix, "var", "lib", "pkg", "index")
+        has_idx = os.path.isdir(idx_dir) and any(
+            n.endswith(".Packages") for n in os.listdir(idx_dir)
+        )
+        bash_bin = os.path.join(prefix, "bin", "bash")
+        runner = [bash_bin, pkg_bin] if os.path.isfile(bash_bin) else [pkg_bin]
+        if not has_idx:
+            subprocess.run(runner + ["update"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+        subprocess.run(runner + ["install", "proot"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+    except Exception:
+        pass
+    finally:
+        try:
+            os.rmdir(lock_dir)
+        except Exception:
+            pass
+
+    return proot_bin if os.access(proot_bin, os.X_OK) else ""
+
+
+def apply_hardening(rlimits_cfg: dict) -> None:
+    try:
+        libc = ctypes.CDLL("libc.so")
+        libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    except Exception:
+        pass
+
+    caps = [
+        (resource.RLIMIT_CORE, 0),
+        (resource.RLIMIT_NOFILE, int(rlimits_cfg.get("nofile", 4096))),
+        (resource.RLIMIT_FSIZE, int(rlimits_cfg.get("fsize_mb", 512)) * 1024 * 1024),
+    ]
+    if hasattr(resource, "RLIMIT_NPROC"):
+        caps.append((resource.RLIMIT_NPROC, int(rlimits_cfg.get("nproc", 256))))
+
+    for res_id, desired in caps:
+        if desired < 0:
+            continue
+        try:
+            soft, hard = resource.getrlimit(res_id)
+            target_hard = hard if hard == resource.RLIM_INFINITY else min(hard, max(soft, desired))
+            target_soft = desired if hard == resource.RLIM_INFINITY else min(desired, target_hard)
+            resource.setrlimit(res_id, (target_soft, target_hard))
+        except Exception:
+            pass
+
+
+def extract_cmd_string(cmd_args: list) -> str:
+    if len(cmd_args) >= 3 and cmd_args[1] in ("-c", "-lc", "-ic"):
+        return cmd_args[2]
+    if len(cmd_args) >= 2 and cmd_args[0].endswith(("sh", "bash")) and "-c" in cmd_args:
+        idx = cmd_args.index("-c")
+        if idx + 1 < len(cmd_args):
+            return cmd_args[idx + 1]
+    return " ".join(cmd_args)
+
+
+def load_proxy_env(home: str) -> dict:
+    """Parse key=value exports from $HOME/etc/proxy.env without invoking a shell."""
+    out = {}
+    proxy_file = os.path.join(home, "etc", "proxy.env")
+    if not os.path.isfile(proxy_file):
+        return out
+    try:
+        with open(proxy_file, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if line.startswith("export ") and "=" in line:
+                    kv = line[7:].split("=", 1)
+                    k = kv[0].strip()
+                    v = kv[1].strip()
+                    if len(v) >= 2 and ((v[0] == "'" and v[-1] == "'") or (v[0] == '"' and v[-1] == '"')):
+                        v = v[1:-1]
+                    if k:
+                        out[k] = v
+    except Exception:
+        pass
+    return out
+
+
+def bind_proot_secret_mask(proot_cmd: list, stub_dir: str, secret_path: str, workspace: str, persist_dir: str) -> None:
+    """Mask a secret root without clobbering an active workspace nested inside it."""
+    norm_secret = os.path.normpath(secret_path)
+    if not os.path.exists(norm_secret):
+        return
+    if workspace == norm_secret or workspace.startswith(norm_secret + "/"):
+        try:
+            for entry in sorted(os.listdir(norm_secret)):
+                child = os.path.join(norm_secret, entry)
+                if workspace == child or workspace.startswith(child + "/"):
+                    bind_proot_secret_mask(proot_cmd, stub_dir, child, workspace, persist_dir)
+                elif os.path.abspath(child) != os.path.abspath(persist_dir):
+                    if os.path.isdir(child):
+                        proot_cmd.extend(["-b", f"{stub_dir}:{child}"])
+        except Exception:
+            pass
+        return
+    proot_cmd.extend(["-b", f"{stub_dir}:{norm_secret}"])
+
+
+def vet_command(cmd_args: list) -> tuple:
+    cmd_str = extract_cmd_string(cmd_args)
+    if PRIV_CMD_RE.search(cmd_str):
+        return False, "privilege_escalation_blocked", "Privileged command (rish/am/pm/su) is blocked inside sandbox."
+    if SECRET_CMD_RE.search(cmd_str):
+        return False, "secret_path_protected", "Direct access to protected app/credential directories (~/.gemini, ~/.config, runtime/) is blocked inside sandbox."
+    return True, "", ""
+
+
+def build_preload(prefix: str, include_sandbox: bool = True) -> str:
+    libs = []
+    seen_names = set()
+    if include_sandbox:
+        sbox_lib = os.path.join(prefix, "lib", "libagy_sandbox.so")
+        if os.path.isfile(sbox_lib):
+            libs.append(sbox_lib)
+            seen_names.add("libagy_sandbox.so")
+    texec = os.path.join(prefix, "lib", "libtermux-exec.so")
+    if os.path.isfile(texec):
+        libs.append(texec)
+        seen_names.add("libtermux-exec.so")
+    existing = os.environ.get("LD_PRELOAD", "")
+    for item in existing.split(":"):
+        item = item.strip()
+        bname = os.path.basename(item)
+        if item and bname not in seen_names and "liblse_compat.so" not in bname and os.path.isfile(item):
+            libs.append(item)
+            seen_names.add(bname)
+    return ":".join(libs)
+
+
+def print_status(prefix: str, home: str, cfg: dict, log_path: str) -> int:
+    proot_bin = os.path.join(prefix, "bin", "proot")
+    sbox_lib = os.path.join(prefix, "lib", "libagy_sandbox.so")
+    blocked_count = 0
+    if os.path.isfile(log_path):
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"blocked"' in line:
+                        blocked_count += 1
+        except Exception:
+            pass
+    out = {
+        "ok": True,
+        "tier": 2 if cfg.get("strict_proot") else 1,
+        "strict_proot": bool(cfg.get("strict_proot")),
+        "allow_network": bool(cfg.get("allow_network", True)),
+        "proot_installed": os.path.isfile(proot_bin) and os.access(proot_bin, os.X_OK),
+        "libagy_sandbox_installed": os.path.isfile(sbox_lib),
+        "blocked_count": blocked_count,
+        "log_file": log_path,
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--tier", choices=["1", "2"], default=None)
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--workspace", default=None)
+    parser.add_argument("--rw", default=None)
+    parser.add_argument("--deny", default=None)
+    parser.add_argument("--net", choices=["0", "1"], default=None)
+    parser.add_argument("--source", default=os.environ.get("AGY_SANDBOX_SOURCE", "terminal"))
+    parser.add_argument("--no-auto-install", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("-h", "--help", action="store_true")
+
+    args, rest = parser.parse_known_args()
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+
+    prefix = resolve_prefix()
+    home = resolve_home(prefix)
+    cfg = load_sandbox_config(home)
+    log_path = os.environ.get("AGY_SANDBOX_LOG") or os.path.join(home, "logs", "sandbox.jsonl")
+
+    if args.help:
+        print("Usage: agy-sandbox [--tier 1|2] [--strict] [--workspace DIR] [--net 0|1] [--status] [--] <cmd...>")
+        return 0
+    if args.status:
+        return print_status(prefix, home, cfg, log_path)
+    if not rest:
+        print("agy-sandbox: missing command", file=sys.stderr)
+        return 2
+
+    # Bypass if explicitly opted out outside sandbox
+    if os.environ.get("AGY_SANDBOX_BYPASS") == "1":
+        os.execvp(rest[0], rest)
+
+    workspace = normalize_android_path(
+        args.workspace
+        or os.environ.get("AGY_SANDBOX_WORKSPACE")
+        or os.environ.get("AGY_PROJECT_DIR")
+        or os.getcwd()
+    )
+
+    # Determine network policy: explicit flag > env > exebox synthetic offline proxy > sandbox.json
+    system_proxy = load_proxy_env(home)
+    http_proxy_val = os.environ.get("HTTP_PROXY", "")
+    is_user_system_proxy = bool(system_proxy.get("HTTP_PROXY") and system_proxy.get("HTTP_PROXY") == http_proxy_val)
+    if args.net is not None:
+        net_allowed = args.net
+    elif os.environ.get("AGY_SANDBOX_NETWORK") in ("0", "1"):
+        net_allowed = os.environ["AGY_SANDBOX_NETWORK"]
+    elif os.environ.get("AGY_SANDBOX_EXEBOX_OFFLINE") == "1":
+        net_allowed = "0"
+    elif os.environ.get("EXEBOXESCAPE") and http_proxy_val.startswith("http://127.0.0.1") and not is_user_system_proxy:
+        net_allowed = "0"
+    else:
+        net_allowed = "1" if cfg.get("allow_network", True) else "0"
+
+    # Pre-exec command vetting
+    vet_ok, vet_reason, vet_msg = vet_command(rest)
+    if not vet_ok:
+        append_audit(log_path, {
+            "ts": int(time.time() * 1000),
+            "pid": os.getpid(),
+            "tier": "preexec",
+            "source": args.source,
+            "action": "blocked",
+            "op": "preexec_vet",
+            "target": extract_cmd_string(rest)[:256],
+            "reason": vet_reason,
+            "workspace": workspace,
+        })
+        print(f"[AGY-SANDBOX BLOCKED] {vet_msg} Re-run with BypassSandbox or user approval to elevate.", file=sys.stderr)
+        return 126
+
+    exe_resolved = shutil.which(rest[0], path=f"{os.path.join(prefix, 'bin')}:/system/bin:{os.environ.get('PATH', '')}") or rest[0]
+    strict_requested = (
+        args.strict
+        or args.tier == "2"
+        or bool(cfg.get("strict_proot"))
+        or os.environ.get("AGY_SANDBOX_STRICT") == "1"
+        or (args.tier != "1" and is_static_elf(exe_resolved))
+    )
+
+    sandbox_tmp = tempfile.mkdtemp(prefix="agy_sb_tmp_", dir=os.path.join(prefix, "tmp") if os.path.isdir(os.path.join(prefix, "tmp")) else None)
+    os.chmod(sandbox_tmp, 0o700)
+
+    env = os.environ.copy()
+    env["PREFIX"] = prefix
+    env["TERMUX__PREFIX"] = prefix
+    env["TERMUX__ROOTFS"] = "/"
+    env["TERMUX_APP__DATA_DIR"] = home
+    env["AGY_SANDBOX_ACTIVE"] = "1"
+    env["AGY_SANDBOX_SOURCE"] = args.source
+    env["AGY_SANDBOX_HOME"] = home
+    env["AGY_SANDBOX_WORKSPACE"] = workspace
+    env["AGY_SANDBOX_TMP"] = sandbox_tmp
+    env["AGY_SANDBOX_NETWORK"] = net_allowed
+    env["AGY_SANDBOX_LOG"] = log_path
+    env["AGY_SANDBOX_PERSISTENT_DIR"] = os.path.join(home, ".gemini", "antigravity", "persistent_terminals")
+    if args.rw:
+        env["AGY_SANDBOX_RW_PATHS"] = args.rw
+    if args.deny:
+        env["AGY_SANDBOX_DENY_PATHS"] = args.deny
+    ca_bundle = os.path.join(home, "etc", "tls", "cert.pem")
+    if not (os.path.isfile(ca_bundle) and os.path.getsize(ca_bundle) > 0):
+        ca_bundle = os.path.join(prefix, "etc", "tls", "cert.pem")
+    if os.path.isfile(ca_bundle):
+        for k in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "PIP_CERT"):
+            env.setdefault(k, ca_bundle)
+    cert_dir = os.path.join(prefix, "etc", "tls", "certs")
+    if os.path.isdir(cert_dir):
+        env.setdefault("SSL_CERT_DIR", cert_dir)
+    user_cas = os.path.join(home, "etc", "tls", "user-cas.pem")
+    if os.path.isfile(user_cas) and os.path.getsize(user_cas) > 0:
+        env.setdefault("NODE_EXTRA_CA_CERTS", user_cas)
+
+    for k, v in system_proxy.items():
+        env.setdefault(k, v)
+    env.setdefault("NO_PROXY", "127.0.0.1,localhost,::1,.local")
+    env.setdefault("no_proxy", env["NO_PROXY"])
+    if os.environ.get("AGY_GODEBUG"):
+        env["GODEBUG"] = os.environ["AGY_GODEBUG"]
+    elif not env.get("GODEBUG") or env.get("GODEBUG") == "netdns=go":
+        env["GODEBUG"] = "netdns=cgo"
+
+    env["TMPDIR"] = sandbox_tmp
+    env["PROOT_TMP_DIR"] = sandbox_tmp
+    env["LD_LIBRARY_PATH"] = os.path.join(prefix, "lib")
+    env["PATH"] = f"{os.path.join(prefix, 'bin')}:/system/bin"
+    env["LD_PRELOAD"] = build_preload(prefix, include_sandbox=True)
+
+    proot_bin = ""
+    if strict_requested:
+        proot_bin = ensure_proot(prefix, allow_install=(not args.no_auto_install and net_allowed == "1"))
+        if not proot_bin:
+            append_audit(log_path, {
+                "ts": int(time.time() * 1000),
+                "pid": os.getpid(),
+                "tier": "2",
+                "source": args.source,
+                "action": "fallback_tier1",
+                "op": "proot_unavailable",
+                "target": exe_resolved,
+                "reason": "proot binary unavailable; falling back to Tier 1",
+                "workspace": workspace,
+            })
+
+    use_tier2 = bool(strict_requested and proot_bin)
+    env["AGY_SANDBOX_TIER"] = "2" if use_tier2 else "1"
+
+    if args.dry_run:
+        print(json.dumps({
+            "tier": 2 if use_tier2 else 1,
+            "workspace": workspace,
+            "network": net_allowed,
+            "sandbox_tmp": sandbox_tmp,
+            "proot": proot_bin or None,
+            "cmd": rest,
+        }))
+        shutil.rmtree(sandbox_tmp, ignore_errors=True)
+        return 0
+
+    apply_hardening(cfg.get("rlimits", {}))
+
+    if use_tier2:
+        proot_loader_bases = [prefix]
+        proot_real_prefix = os.path.dirname(os.path.dirname(os.path.realpath(proot_bin)))
+        if proot_real_prefix not in proot_loader_bases:
+            proot_loader_bases.append(proot_real_prefix)
+        for loader_env, loader_name in (("PROOT_LOADER", "loader"), ("PROOT_LOADER_32", "loader32")):
+            for base in proot_loader_bases:
+                cand = os.path.join(base, "libexec", "proot", loader_name)
+                if os.path.isfile(cand):
+                    env[loader_env] = cand
+                    break
+
+        stub_dir = os.path.join(sandbox_tmp, ".empty_ro")
+        os.makedirs(stub_dir, exist_ok=True)
+        os.chmod(stub_dir, 0o500)
+
+        proot_cmd = [
+            proot_bin,
+            "-w", normalize_android_path(os.getcwd()),
+            "-b", f"{sandbox_tmp}:/tmp",
+            "-b", f"{prefix}:{prefix}",
+        ]
+        for sys_dir in ("/system", "/apex", "/vendor"):
+            if os.path.isdir(sys_dir):
+                proot_cmd.extend(["-b", f"{sys_dir}:{sys_dir}"])
+
+        persist_dir = env["AGY_SANDBOX_PERSISTENT_DIR"]
+        for secret in (".gemini", ".config", "runtime", ".ssh", ".gnupg", ".termux_authinfo", os.path.join("etc", "ssh")):
+            target_secret = os.path.join(home, secret)
+            bind_proot_secret_mask(proot_cmd, stub_dir, target_secret, workspace, persist_dir)
+
+        proot_cmd.extend(["-b", f"{workspace}:{workspace}"])
+        if os.path.isdir(persist_dir):
+            proot_cmd.extend(["-b", f"{persist_dir}:{persist_dir}"])
+
+        for guest_path, candidates in (
+            ("/etc/resolv.conf", (os.path.join(home, "etc", "resolv.conf"), os.path.join(prefix, "etc", "resolv.conf"))),
+            ("/etc/hosts", (os.path.join(home, "etc", "hosts"), os.path.join(prefix, "etc", "hosts"))),
+            ("/etc/ssl/certs/ca-certificates.crt", (ca_bundle,)),
+            ("/etc/ssl/cert.pem", (ca_bundle,)),
+        ):
+            for src in candidates:
+                if src and os.path.isfile(src):
+                    proot_cmd.extend(["-b", f"{src}:{guest_path}"])
+                    break
+
+        proot_cmd.extend(rest)
+        os.execvpe(proot_bin, proot_cmd, env)
+
+    os.execvpe(exe_resolved, [rest[0]] + rest[1:], env)
+    return 127
+
+
+if __name__ == "__main__":
+    sys.exit(main())

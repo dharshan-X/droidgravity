@@ -155,8 +155,19 @@ public final class SeedPackageInstaller {
 
     private static boolean isPackageAvailable(Context context, File prefix,
                                               String packageName, File logFile) {
-        String executable = "python".equals(packageName) ? "python3" : packageName;
-        File binary = new File(prefix, "bin/" + executable);
+        String relPath;
+        if ("python".equals(packageName)) {
+            relPath = "bin/python3";
+        } else if ("ripgrep".equals(packageName)) {
+            relPath = "bin/rg";
+        } else if ("openssh".equals(packageName)) {
+            relPath = "bin/sshd";
+        } else if ("openssh-sftp-server".equals(packageName)) {
+            relPath = "libexec/sftp-server";
+        } else {
+            relPath = "bin/" + packageName;
+        }
+        File binary = new File(prefix, relPath);
         if (!binary.isFile()) {
             return false;
         }

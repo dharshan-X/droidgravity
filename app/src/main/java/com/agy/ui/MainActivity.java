@@ -147,6 +147,8 @@ public class MainActivity extends Activity
 
         themeManager = new ThemeManager(this);
         themeManager.applyToActivity(this);
+        com.agy.ui.webview.SandboxPrefs.syncConfigFile(
+                this, com.agy.ui.webview.SandboxPrefs.isStrictProot(this));
 
 
         oauthManager = new OAuthManager();
@@ -545,6 +547,22 @@ public class MainActivity extends Activity
     }
 
     public static final int REQUEST_DIR_CHOOSER = 2002;
+
+    public void evaluateJs(final String script) {
+        if (script == null || webViewHost == null || webViewHost.getWebView() == null) {
+            return;
+        }
+        final android.webkit.WebView wv = webViewHost.getWebView();
+        wv.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    wv.evaluateJavascript(script, null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
 
     public void launchDirectoryPicker() {
         try {

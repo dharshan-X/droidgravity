@@ -33,4 +33,14 @@ public final class ThemeBridge {
     public String getTheme() {
         return theme != null ? theme.getTheme() : "dark";
     }
+
+    public void setThemeVariant(String variant) {
+        if (theme != null) {
+            theme.setThemeVariant(variant);
+        }
+    }
+
+    public String getThemeVariant() {
+        return theme != null ? theme.getThemeVariant() : "";
+    }
 }

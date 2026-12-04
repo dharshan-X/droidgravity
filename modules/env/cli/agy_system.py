@@ -77,8 +77,42 @@ def cmd_info(args):
         print("=== Android System Info ===")
         print(f"  Battery:      {res.get('battery', '?')}% {'(Charging)' if res.get('charging') else ''}")
         print(f"  Network:      {res.get('network', 'unknown')}")
+        details = res.get("network_details") or {}
+        if details:
+            print(f"  Validated:    {details.get('validated')} (PrivateDNS={details.get('private_dns_active')})")
+            if details.get("dns_servers"):
+                print(f"  DNS Servers:  {', '.join(details['dns_servers'])}")
+            if details.get("http_proxy"):
+                print(f"  HTTP Proxy:   {details['http_proxy']}")
         print(f"  Storage Free: {res.get('storage_free_mb', '?')} MB")
         print(f"  Memory Free:  {res.get('memory_free_mb', '?')} MB")
+
+
+def cmd_net(args):
+    out = {"gateway": client.send_command("network_status", {"refresh": bool(getattr(args, "refresh", False))})}
+    if getattr(args, "check", False):
+        sys.path.insert(0, os.path.join(MODULES_ENV_DIR, "diagnostics"))
+        import network_check
+        out["local_check"] = network_check.run_network_check(live_dns=getattr(args, "live", False))
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        gw = out["gateway"]
+        print("=== Android Network Status ===")
+        if gw.get("ok"):
+            print(f"  Transport:    {gw.get('transport', '?')} (validated={gw.get('validated')}, metered={gw.get('metered')})")
+            print(f"  Private DNS:  {gw.get('private_dns_active')} ({gw.get('private_dns_server') or 'auto/off'})")
+            print(f"  DNS Servers:  {', '.join(gw.get('dns_servers', []))}")
+            print(f"  HTTP Proxy:   {gw.get('http_proxy') or 'direct'}")
+            print(f"  NO_PROXY:     {gw.get('no_proxy', '')}")
+            print(f"  User CAs:     {gw.get('user_ca_count', 0)}")
+        else:
+            print(f"  Gateway:      offline ({gw.get('error', 'unreachable')})")
+        if "local_check" in out:
+            lc = out["local_check"]
+            print(f"  Local Check:  ok={lc.get('ok')} resolv_aligned={lc.get('resolv_aligned')} ca_certs={lc.get('ca_bundle', {}).get('cert_count', 0)}")
+            if "system_dns_lookup" in lc:
+                print(f"  DNS Lookup:   {lc['system_dns_lookup']}")
 
 
 def cmd_clipboard(args):
@@ -101,6 +135,54 @@ def cmd_clipboard(args):
         else:
             print(f"[ERROR] Clipboard get failed: {res.get('error', 'unknown error')}", file=sys.stderr)
             sys.exit(1)
+
+
+def cmd_ssh(args):
+    action = args.action
+    if action == "status":
+        res = commands.ssh_status()
+    elif action in ("start", "stop", "restart", "enable", "disable"):
+        res = commands.ssh_control(action)
+    elif action == "port":
+        if not args.value:
+            print("[ERROR] port value required", file=sys.stderr)
+            sys.exit(1)
+        res = commands.ssh_config(port=int(args.value))
+    elif action == "bind":
+        if not args.value:
+            print("[ERROR] bind scope required (all|local)", file=sys.stderr)
+            sys.exit(1)
+        res = commands.ssh_config(bind=args.value)
+    elif action == "add-key":
+        key = args.value or sys.stdin.read().strip()
+        res = commands.ssh_add_key(key)
+    elif action == "set-password":
+        pw = args.value if args.value is not None else sys.stdin.readline().rstrip("\r\n")
+        res = commands.ssh_set_password(pw)
+    else:
+        res = {"ok": False, "error": f"Unknown ssh action: {action}"}
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("ok"):
+        state = "running" if res.get("running") else "stopped"
+        print(f"=== Android SSH Host ({state}) ===")
+        print(f"  Enabled:       {res.get('enabled')}")
+        print(f"  Listen:        {res.get('bind', 'all')}:{res.get('port', 8022)}")
+        print(f"  User:          {res.get('user', '?')}")
+        if res.get("ips"):
+            print(f"  LAN IP(s):     {', '.join(res['ips'])}")
+        for c in res.get("connect_commands") or []:
+            print(f"  LAN Connect:   {c}")
+        if res.get("adb_command"):
+            print(f"  ADB Connect:   {res['adb_command']}")
+        if res.get("initial_password"):
+            print(f"  Initial Pass:  {res['initial_password']}")
+        if res.get("message"):
+            print(f"  Note:          {res['message']}")
+    else:
+        print(f"[ERROR] SSH command failed: {res.get('error', 'unknown error')}", file=sys.stderr)
+        sys.exit(1)
 
 
 def main():
@@ -135,11 +217,29 @@ def main():
     p_info = subparsers.add_parser("info")
     p_info.set_defaults(func=cmd_info)
 
+    # net
+    p_net = subparsers.add_parser("net")
+    p_net.add_argument("--refresh", action="store_true", help="Force Android NetworkConfigWriter sync")
+    p_net.add_argument("--check", action="store_true", help="Run local resolv.conf/CA/proxy verification")
+    p_net.add_argument("--live", action="store_true", help="Probe live DNS with --check")
+    p_net.set_defaults(func=cmd_net)
+
     # clipboard
     p_clip = subparsers.add_parser("clipboard")
     p_clip.add_argument("action", choices=["get", "set"])
     p_clip.add_argument("text", nargs="?", default="")
     p_clip.set_defaults(func=cmd_clipboard)
+
+    # ssh
+    p_ssh = subparsers.add_parser("ssh")
+    p_ssh.add_argument(
+        "action",
+        choices=["status", "start", "stop", "restart", "enable", "disable", "port", "bind", "add-key", "set-password"],
+        default="status",
+        nargs="?",
+    )
+    p_ssh.add_argument("value", nargs="?", default=None)
+    p_ssh.set_defaults(func=cmd_ssh)
 
     args = parser.parse_args()
     if hasattr(args, "func"):

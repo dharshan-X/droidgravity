@@ -21,8 +21,10 @@ public final class GatewayDispatcher {
     private final ExecHandler execHandler;
 
     private final com.agy.browser.AgentBrowserManager agentBrowserManager;
+    private final Context appContext;
 
     public GatewayDispatcher(Context context, LogRingBuffer logBuffer) {
+        this.appContext = context.getApplicationContext();
         this.notificationHandler = new NotificationHandler(context);
         this.browserHandler = new BrowserHandler(context);
         this.powerHandler = new PowerHandler(context);
@@ -55,6 +57,10 @@ public final class GatewayDispatcher {
                 return clipboardHandler.handle(payload);
             case "system_info":
                 return deviceHandler.handleSystemInfo();
+            case "network_status":
+                return deviceHandler.handleNetworkStatus(payload.optBoolean("refresh", false));
+            case "refresh_network":
+                return deviceHandler.handleNetworkStatus(true);
             case "vibrate":
                 return deviceHandler.handleVibrate(payload);
             case "toast":
@@ -94,6 +100,35 @@ public final class GatewayDispatcher {
                     crashResp.put("crash", latest != null ? latest : JSONObject.NULL);
                 } catch (Exception ignored) {}
                 return crashResp;
+            case "sandbox_audit":
+                return getSandboxAuditJson(payload.optInt("tail", 50));
+            case "sandbox_config":
+                return handleSandboxConfig(payload);
+            case "ssh_status":
+                return com.agy.ssh.SshHostManager.getInstance(appContext).getStatusJson(true);
+            case "ssh_config":
+                return com.agy.ssh.SshHostManager.getInstance(appContext).configure(payload);
+            case "ssh_control":
+                return com.agy.ssh.SshHostManager.getInstance(appContext)
+                        .handleControl(optNonNullString(payload, "action", "status"));
+            case "ssh_add_key":
+                return com.agy.ssh.SshHostManager.getInstance(appContext)
+                        .addKey(optNonNullString(payload, "key", ""));
+            case "ssh_set_password":
+                return com.agy.ssh.SshHostManager.getInstance(appContext)
+                        .setPassword(optNonNullString(payload, "password", ""));
+            case "ssh_remote_hosts":
+                return dispatchSshRemote("list_hosts", payload);
+            case "ssh_remote_probe":
+                return dispatchSshRemote("probe", payload);
+            case "ssh_remote_ls":
+                return dispatchSshRemote("ls", payload);
+            case "ssh_remote_sync":
+                return dispatchSshRemote("sync_pull", payload);
+            case "ssh_remote_push":
+                return dispatchSshRemote("sync_push", payload);
+            case "ssh_remote_forget":
+                return dispatchSshRemote("forget", payload);
             default:
                 JSONObject err = new JSONObject();
                 try {
@@ -106,6 +141,83 @@ public final class GatewayDispatcher {
 
     public com.agy.log.CommandHistory getCommandHistory() {
         return commandHistory;
+    }
+
+    public JSONObject getSandboxAuditJson(int tail) {
+        JSONObject resp = new JSONObject();
+        org.json.JSONArray arr = new org.json.JSONArray();
+        try {
+            java.io.File logFile = new java.io.File(appContext.getFilesDir(), "logs/sandbox.jsonl");
+            if (logFile.isFile()) {
+                java.util.List<String> lines = new java.util.ArrayList<>();
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(new java.io.FileInputStream(logFile), java.nio.charset.StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        String trimmed = line.trim();
+                        if (!trimmed.isEmpty()) {
+                            lines.add(trimmed);
+                        }
+                    }
+                }
+                int start = Math.max(0, lines.size() - Math.max(1, tail));
+                for (int i = start; i < lines.size(); i++) {
+                    try {
+                        arr.put(new JSONObject(lines.get(i)));
+                    } catch (Exception ignored) {}
+                }
+            }
+            java.io.File cfgFile = com.agy.ui.webview.SandboxPrefs.getConfigFile(appContext);
+            resp.put("ok", true);
+            resp.put("events", arr);
+            resp.put("config", com.agy.ui.webview.SandboxPrefs.readConfigJson(cfgFile));
+        } catch (Exception e) {
+            try {
+                resp.put("ok", false);
+                resp.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return resp;
+    }
+
+    private JSONObject handleSandboxConfig(JSONObject payload) {
+        JSONObject resp = new JSONObject();
+        try {
+            if (payload.has("strict_proot")) {
+                com.agy.ui.webview.SandboxPrefs.setStrictProot(appContext, payload.optBoolean("strict_proot", false));
+            }
+            java.io.File cfgFile = com.agy.ui.webview.SandboxPrefs.getConfigFile(appContext);
+            resp.put("ok", true);
+            resp.put("config", com.agy.ui.webview.SandboxPrefs.readConfigJson(cfgFile));
+        } catch (Exception e) {
+            try {
+                resp.put("ok", false);
+                resp.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return resp;
+    }
+
+    private static String optNonNullString(JSONObject payload, String key, String fallback) {
+        if (payload == null || !payload.has(key) || payload.isNull(key)) {
+            return fallback;
+        }
+        return payload.optString(key, fallback);
+    }
+
+    private JSONObject dispatchSshRemote(String action, JSONObject payload) {
+        try {
+            JSONObject req = new JSONObject(payload != null ? payload.toString() : "{}");
+            req.put("action", action);
+            return com.agy.ssh.SshHostManager.getInstance(appContext).handleRemoteAction(req);
+        } catch (Exception e) {
+            JSONObject err = new JSONObject();
+            try {
+                err.put("ok", false);
+                err.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+            return err;
+        }
     }
 
     public void releaseResources() {

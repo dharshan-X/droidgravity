@@ -57,7 +57,7 @@ stateDiagram-v2
     state PREFLIGHT {
         CheckStorage: Проверка приватной ФС (не noexec)
         CheckPort: Проверка доступности TCP-порта
-        ConfigureEnv: Экспорт LD_LIBRARY_PATH, PATH, SSL_CERT_FILE
+        ConfigureEnv: Экспорт LD_LIBRARY_PATH, PATH, SSL_CERT_FILE, proxy.env и синхронизация resolv.conf -> cd $HOME
     }
 
     PREFLIGHT --> SPAWNING: start_core.sh

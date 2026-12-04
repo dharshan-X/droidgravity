@@ -22,8 +22,8 @@ graph TD
 
     subgraph Bridge_Layer ["Bridge & Security"]
         MA --> AB["AndroidBridge (JavascriptInterface 'Android')"]
-        AB --> UB["UiBridge (onUiReady, fatal errors, desktop mode)"]
-        AB --> TB["ThemeBridge (Синхронизация тем)"]
+        AB --> UB["UiBridge (onUiReady, fatal errors, desktop mode, sandbox)"]
+        AB --> TB["ThemeBridge (Синхронизация тем и варианта Halloween)"]
         AB --> EB["EngineBridge (Статус и параметры ядра)"]
         AB --> ECJ["EngineConfigJson (Сериализация конфигурации)"]
     end
@@ -36,6 +36,7 @@ graph TD
         CPS --> OUW["OpenUrlWatcher (Перехват OAuth/URL из stdout потока)"]
         CPS --> LS["Процесс language_server (Glibc / ARM64)"]
         CSS --> AGD["Фоновый демон agy-daemon (CLI Task Engine)"]
+        CSS --> SSHM["SshHostManager & SshPrefs (OpenSSH sshd на порту 8022)"]
     end
 
     subgraph Gateway_Layer ["Системный шлюз (System Gateway)"]
@@ -46,7 +47,7 @@ graph TD
         GD --> PH["PowerHandler (Управление частичными WakeLock)"]
         GD --> CH["ClipboardHandler (Чтение/запись системного буфера)"]
         GD --> DH["DeviceHandler (Батарея, сеть, вибро, тосты)"]
-        GD --> EH["ExecHandler (Локальное выполнение команд и rish)"]
+        GD --> EH["ExecHandler (agy-sandbox Tier 1/2 и rish)"]
     end
 
     subgraph Platform_Layer ["Интеграция с Android"]
@@ -104,7 +105,7 @@ graph TD
   - Статические файлы (`files/web/*`) отдаются напрямую из локального кэша приложения в памяти, не нагружая Go-сервер ядра. RPC и веб-сокеты (`/exa.*`, `/jetski.*`, streaming) прозрачно пропускаются к ядру.
   - `LoopbackSidecarProxy` перехватывает `GET`/`HEAD`-запросы сайдкаров (`http://localhost:<port>` / `http://127.0.0.1:<port>` с параметром `?token=...`), сохраняет в памяти токен и session cookie порта и прокидывает их в подресурсы (`/styles.css`, `/app.js`, `/preload.js`, `/api/*`), обходя кросс-схемную блокировку `SameSite`-cookie между `https://127.0.0.1` и `http://localhost` в WebView.
 - **`AppHtmlInjector`**:
-  - Внедряет в `<head>` веб-бандла строгую директиву Content-Security-Policy (CSP), разрешая внешние HTTPS-ресурсы и локальные loopback HTTP/WS-подключения/фреймы (`localhost`, `127.0.0.1`) для встроенных сайдкаров, таких как Swarm.
+  - Внедряет в `<head>` веб-бандла строгую директиву Content-Security-Policy (CSP), разрешая внешние HTTPS-ресурсы и локальные loopback HTTP/WS-подключения/фреймы (`localhost`, `127.0.0.1`, `[::1]`) для встроенных сайдкаров, таких как Swarm.
   - Инициализирует глобальные объекты `window.__APP_CONFIG__`, `window.__AG_ENDPOINTS__`, `window.__AG_CSRF__` и одноразовый криптографический токен `blobBridgeToken`.
 - **Файловый пикер и загрузки (`FileDownloader`)**:
   - Обрабатывает загрузки обычных файлов и Base64 Blobs (`saveBlob`).
@@ -122,26 +123,40 @@ graph TD
 | `open_url` | `BrowserHandler` | Открытие внешних ссылок и системных документов через `UriDispatcher`. |
 | `wakelock` | `PowerHandler` | Захват и освобождение именованных частичных WakeLock'ов для длительных скриптов. |
 | `clipboard` / `clipboard_set` | `ClipboardHandler` | Асинхронное чтение и запись в системный буфер обмена на UI-потоке. |
-| `system_info` | `DeviceHandler` | Сбор телеметрии: уровень заряда батареи, статус зарядки, тип сети, свободная память и диск. |
+| `system_info` | `DeviceHandler` | Сбор телеметрии: уровень заряда батареи, статус зарядки, современный сетевой снимок (`NetworkCapabilities`/`LinkProperties` в `network_details`), свободная память и диск. |
+| `network_status` / `refresh_network` | `DeviceHandler` | Полный снимок DNS, Private DNS, HTTP-прокси, `NO_PROXY` и CA-бандла; `refresh_network` принудительно синхронизирует `resolv.conf`/`hosts`/`proxy.env`/`cert.pem`. |
 | `vibrate` | `DeviceHandler` | Тактильный отклик (Haptic Feedback) заданной длительности. |
 | `toast` | `DeviceHandler` | Отображение нативных всплывающих сообщений (Toast). |
-| `exec` | `ExecHandler` | Выполнение команд в шелле (`/system/bin/sh` или повышенный `rish` через Shizuku) с таймаутом и захватом потоков. |
+| `exec` | `ExecHandler` | Выполнение команд в изолированной среде `agy-sandbox` (Tier 1 `LD_PRELOAD` / Tier 2 `proot` через `SandboxPrefs`) или в повышенном `rish` через Shizuku (исключая вложенную песочницу) с таймаутом и захватом потоков. |
+| `sandbox_audit` | `GatewayDispatcher` | Получение состояния строгой песочницы (`SandboxPrefs`) и последних событий из `logs/sandbox.jsonl`. |
+| `sandbox_config` | `GatewayDispatcher` | Чтение и переключение режима Strict Sandbox (`proot`) с синхронизацией `.gemini/antigravity-app/sandbox.json`. |
+| `ssh_status` | `SshHostManager` | Получение состояния нативного OpenSSH хоста (`running`, `enabled`, порт, `bind`, LAN IP, `adb_command` и `initial_password`). |
+| `ssh_config` | `SshHostManager` | Обновление конфигурации SSH хоста (`enabled`, `port` 1024–65535 кроме 45157–45161, `bind` `all`/`local`, `password_auth`, `pubkey_auth`). |
+| `ssh_control` | `SshHostManager` | Управление жизненным циклом `sshd` (`start`, `stop`, `restart`, `enable`, `disable`, `status`). |
+| `ssh_add_key` | `SshHostManager` | Валидация и добавление публичного SSH-ключа в `$HOME/.ssh/authorized_keys`. |
+| `ssh_set_password` | `SshHostManager` | Установка пользовательского пароля в `$HOME/.termux_authinfo` (с удалением одноразового `initial_password`). |
+| `ssh_remote_hosts` / `ssh_remote_probe` / `ssh_remote_ls` / `ssh_remote_sync` / `ssh_remote_push` / `ssh_remote_forget` | `SshHostManager` | Исходящий SSH-клиент (`agy-ssh-remote`): чтение `~/.ssh/config` и `recent`, проверка доступа, обзор удалённых каталогов и pull/push синхронизация в `$HOME/ssh-workspaces/`. |
 | `cdp_info` | `AgentBrowserManager` | Получение статуса CDP-прокси, активного порта и списка изолированных вкладок браузера агента. |
 | `cdp_tab` | `AgentBrowserManager` | Управление вкладками браузера агента (`list`, `new`, `close`, `activate`, `show`, `hide`, `navigate`, `dialog`). |
 | `/gateway/status` | `SystemGatewayServer` | Проверка состояния шлюза (health check). |
 | `/gateway/logs` | `SystemGatewayServer` | Чтение последних строк системного лога из кольцевого буфера памяти. |
 | `/gateway/commands` | `SystemGatewayServer` | История выполненных шлюзом команд и их статусов. |
+| `/gateway/sandbox` | `SystemGatewayServer` | Аудит песочницы и сводка последних заблокированных/разрешенных обращений (`logs/sandbox.jsonl`). |
 | `/gateway/crash` | `SystemGatewayServer` | Диагностический снимок последнего падения ядра. |
 
 ### 2.4. Безопасность и JavaScript Bridge (`com.agy.bridge`)
 
 Класс `AndroidBridge` предоставляет минимальный, жестко изолированный интерфейс для фронтенда (`@JavascriptInterface`).
 
-- **Защита от сторонних фреймов:** Опасные операции (`onUiReady`, `onUiError`, `saveBlob`) требуют передачи криптографического токена `blobBridgeToken`, известного только доверенному верхнеуровневому документу. Сравнение токенов производится через `MessageDigest.isEqual` во избежание timing-атак.
+- **Защита от сторонних фреймов:** Чувствительные операции (`onUiReady`, `onUiError`, `saveBlob`, `readClipboard`, `writeClipboard`) требуют передачи криптографического токена `blobBridgeToken`, известного только доверенному верхнеуровневому документу. Сравнение токенов производится через `MessageDigest.isEqual` во избежание timing-атак.
+- **Управление песочницей (`SandboxPrefs`):** `AndroidBridge` экспортирует `isStrictSandbox`, `setStrictSandbox` и `getSandboxStatus` для переключателя `"Strict Sandbox (proot)"` в настройках Web UI и синхронизации состояния между WebView и native-утилитой `agy-sandbox`.
+- **Управление SSH-хостом (`SshPrefs` / `SshHostManager`):** `AndroidBridge` экспортирует `isSshHostEnabled`, `setSshHostEnabled(token, enabled)` и токен-защищённый `getSshHostStatus(token)` (скрывающий секрет `initial_password` при несовпадении `blobBridgeToken`), а также неблокирующий `sshRemoteCall(token, callId, requestJson)` для выбора удалённого SSH-хоста и синхронизации проекта обратно через `UiBridge.evaluateJs`; `EnvInstallScheduler` запускает `SshHostManager` после фонового авто-доустановления `openssh` и `openssh-sftp-server` в `SeedPackageInstaller`.
 - **Изоляция:** Из интерфейса `AndroidBridge` исключен доступ к выполнению шелла, отправке произвольных нотификаций и прямому доступу к Shizuku. Все привилегированные операции вынесены в локальный шлюз `SystemGatewayServer`.
 
-### 2.5. Динамические иконки и темы (`com.agy.theme`)
+### 2.5. Темы, вариант Halloween и динамические иконки (`com.agy.theme`)
 
+- **Хэллоуин-тема и цветовая синхронизация (`ThemeColors`, `ThemePrefs`, `ThemeController`, `ActivityPainter`, `SplashLoadingHtml`):**
+  Поверх базовых режимов `system` / `dark` / `light` поддерживается вариант тёмной темы `"halloween"` (`ThemePrefs` `theme_variant_v1`), окрашивающий статус-бар, панель навигации, окно, WebView и сплэш-экран в глубокий сливово-обсидиановый цвет `#120d1a` (`COLOR_HALLOWEEN`) со светлой костяной типографикой `#f4ede4`, а на загрузочном сплеше (`SplashLoadingHtml`) отображающий SVG-тыкву Джека и оранжево-фиолетовые индикаторы. Переключение доступно через JS-мост (`setThemeVariant` / `getThemeVariant`) и пробрасывается при старте через `window.__AG_THEME_VARIANT__`.
 - **Архитектурный паттерн Duolingo-style Launcher:**
   Вместо `activity-alias` в манифесте объявлены два реальных Activity:
   - `LauncherDarkActivity extends MainActivity` (тема `@style/SplashThemeDark`)
@@ -161,9 +176,12 @@ graph TD
 - **`CdpProxyServer`**:
   - Слушает на `127.0.0.1:<ephemeralPort>` и проксирует HTTP-эндпоинты (`/json/version`, `/json`, `/json/list`, `/json/new`, `/json/close/<id>`, `/json/activate/<id>`), `/devtools/page/<id>` WebSocket и `/devtools/browser` WebSocket к абстрактному Unix-сокету `@webview_devtools_remote_<pid>`.
   - Атомарно создает и удаляет `$HOME/.config/google-chrome/DevToolsActivePort` и `$HOME/.config/chromium/DevToolsActivePort` для детектирования браузера в `language_server`.
-- **`CoreEnvironment`**:
+- **`CoreEnvironment` & Сетевая синхронизация (`DnsCollector`, `CaBundleSync`, `NetworkConfigWriter`, `NetworkMonitor`)**:
   - Экспортирует `CHROME_DEVTOOLS_MCP_JS` на `runtime/bin/chrome-devtools-mcp.py`, запускаемый через шим `runtime/bin/agy-node` на встроенном Python 3.
-  - Экспортирует `OPENSSL_CONF` на `$PREFIX/etc/tls/openssl.cnf` (и `SSL_CERT_FILE` на хранилище сертификатов рантайма), предотвращая ошибку инициализации OpenSSL/Node.js (`EACCES` / `exit status 13`) при наличии стороннего каталога Termux на устройстве.
+  - `DnsCollector` собирает DNS активной валидированной сети (не смешивая неактивные интерфейсы), search domains, статус Private DNS (DoT) и системный HTTP-прокси (`ProxyInfo`); `NetworkMonitor` применяет 150 мс debounce и обновляет конфиги только при реальном изменении снимка.
+  - `CaBundleSync` собирает читаемый даже внутри sandbox бандл `$HOME/etc/tls/cert.pem` (Mozilla roots + пользовательские CA из `AndroidCAStore`), а `NetworkConfigWriter` атомарно синхронизирует `resolv.conf`, `hosts`, `proxy.env` (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) и `network.json` во всех трех корнях `$HOME/etc`, `$PREFIX/etc` и `runtime/etc`.
+  - `CoreEnvironment` передает `GODEBUG=netdns=go` только glibc-ядру `language_server`, тогда как `ShellBridgeInstaller` (формат `4`), `ExecHandler` и `00-env.sh` переключают Bionic-утилиты (`gh`, `curl`, `python3`, `git`) на `GODEBUG=netdns=cgo` (Android `netd`), единый CA-бандл (`REQUESTS_CA_BUNDLE`, `PIP_CERT`, `NODE_EXTRA_CA_CERTS`) и живой `proxy.env`.
+  - `CoreReadyProbe`, `LoopbackSidecarProxy` и `network_security_config.xml` поддерживают IPv6 loopback `::1` и обходят системный HTTP-прокси (`Proxy.NO_PROXY`) для локального loopback IPC.
 
 ---
 

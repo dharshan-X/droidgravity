@@ -30,8 +30,14 @@ fetch() {
         sz_str=" [$(human_size "$size")]"
     fi
     printf 'Get:%s %s%s\n' "$idx" "$url" "$sz_str"
-    curl -# -fL --retry 3 --connect-timeout 20 --cacert "$PKG_CERT" -o "$out.part" "$url" \
-        || { rm -f "$out.part"; die "download failed: $url"; }
+    local rc=0
+    curl -# -fL --retry 3 --retry-delay 1 --connect-timeout 15 --cacert "$PKG_CERT" -o "$out.part" "$url" \
+        || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        pkg_diagnose_curl_error "$rc" "$url"
+        rm -f "$out.part"
+        die "download failed (curl exit $rc): $url"
+    fi
     if [ -n "$sha" ]; then
         have="$(sha256sum "$out.part" | cut -d' ' -f1)"
         [ "$have" = "$sha" ] || { rm -f "$out.part"; die "sha256 mismatch $(basename "$out"): got $have want $sha"; }

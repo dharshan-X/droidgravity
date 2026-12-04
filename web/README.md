@@ -56,7 +56,7 @@ sequenceDiagram
 web/
 ├── build.sh                      # Баш-оркестратор сборщика фрагментов и патчера
 ├── src.manifest                  # Декларативный манифест сборки web/generated/**
-├── patch_main.py                 # Патчер upstream main.js (Desktop Mode + монохромное Eza)
+├── patch_main.py                 # Патчер upstream main.js (Desktop Mode, Halloween Theme, Strict Sandbox proot, Side Panel)
 ├── index.html                    # Корневой HTML-шаблон хоста приложения
 ├── main.js                       # Исходный (upstream) обфусцированный бандл React UI (~9.9 МБ)
 ├── jetbox.css                    # Стили специфичных контролов и терминала
@@ -81,6 +81,10 @@ web/
 │       ├── web_optimizations.js
 │       ├── touch_model_menu.js
 │       ├── theme_sync.js
+│       ├── side_panel_browser.js
+│       ├── ssh_remote.js         # Выбор Local Computer / SSH Host, обзор папок, pull/push синхронизация
+│       ├── effort_context.js     # Слайдер Effort, кольцевой индикатор контекста и тепловая карта токенов
+│       ├── terminal_mobile.js    # Панель Extra Keys, IME-ресайз, шрифт и буфер для xterm.js
 │       └── startup_ready.js
 ├── src/                          # Модульные исходники фрагментов бандлов
 │   ├── boot/                     # Фрагменты раннего старта
@@ -107,11 +111,13 @@ web/
 | Бандл (`web/generated/...`) | Режим | Размер | Назначение |
 |---|---|---|---|
 | **`boot/custom-elements-guard.js`** | IIFE | ~514 B | Предотвращает краш при повторной регистрации Custom Elements в overlay-бандлах. |
-| **`boot/theme-bootstrap.js`** | IIFE | ~1.3 KB | Мгновенно применяет `light`/`dark` до первого рендера, предотвращая мигание экрана. |
+| **`boot/theme-bootstrap.js`** | IIFE | ~1.9 KB | Мгновенно применяет `light`/`dark` и вариант `halloween` (`data-ag-halloween="1"`) до первого рендера, предотвращая мигание экрана. |
 | **`bridge.core.js`** | IIFE | ~12 KB | Полифилл `window.process`, конфигурация, CSRF, discovery эндпоинтов и перехватчик `fetch`. |
-| **`patches/web_optimizations.js`** | IIFE | ~2.2 KB | Ликвидация 300мс задержки тапа, фиксация высоты `--agy-vvh` при открытии IME, GPU-композитинг. |
+| **`patches/web_optimizations.js`** | IIFE | ~4.0 KB | Ликвидация 300мс задержки тапа, фиксация высоты `--agy-vvh` при открытии IME, GPU-композитинг и адаптивный перенос строк в терминальных карточках (`group/terminal-card`, `group/run-command`). |
 | **`patches/touch_model_menu.js`** | IIFE | ~6.7 KB | Адаптация hover-меню выбора моделей Base UI под сенсорный ввод. |
-| **`patches/theme_sync.js`** | IIFE | ~4.7 KB | MutationObserver за классами `<html>`/`<body>` и передача смены темы в нативный Android. |
+| **`patches/theme_sync.js`** | IIFE | ~15 KB | MutationObserver за классами `<html>`/`<body>`, CSS-токены и SVG-визуалы темы `Halloween` (луна/летучие мыши, паутина, фонарь `#ag-halloween-fx`, подсветка композера) и передача темы/варианта в нативный Android. |
+| **`patches/ssh_remote.js`** | IIFE | ~25 KB | Мост и UI для выбора `Local Computer` / `SSH Host`, обзора папок и pull/push синхронизации. |
+| **`patches/effort_context.js`** | IIFE | ~16 KB | Слайдер `Effort <Level>` для выбора усилий модели, круговой индикатор контекста в строке `Ask anything` и раскрывающаяся тепловая карта токенов. |
 | **`patches/startup_ready.js`** | IIFE | ~4.7 KB | Детектор первого полезного рендера DOM и перехватчик JS-ошибок для `AndroidBridge`. |
 | **`main.js`** | Raw + Patch | ~9.5 MB | Рабочий бандл React UI, пропатченный скриптом `patch_main.py`. |
 
@@ -135,6 +141,13 @@ web/
 3. **Монохроматизация логотипа Eza**:
    - Upstream-логотип Antigravity содержит жестко зашитый многоцветный SVG (`mask0_6153_71`).
    - Патчер заменяет тело компонента `var Eza=...` на монохромный плоский SVG, использующий CSS-токены `text-[#9AA0A6]` (тёмная тема) и `text-[#5F6368]` (светлая тема).
+4. **Переключатель `SSH Host (sshd)`**:
+   - Функция `patch_ssh_host_toggle` внедряет React-компонент `window.__agSshHostRow` рядом с переключателем `Halloween Theme` / `Desktop Mode`, отображающий живой статус, PID, LAN IP:port (или команду `adb forward`) и начальный пароль через `Android.getSshHostStatus(token)` / `Android.setSshHostEnabled(token, enabled)`.
+5. **Выбор проекта `Local Computer` + `SSH Host…` (`patch_ssh_project_choosers` и `patches/ssh_remote.js`)**:
+   - Включает `sshRemoteFeature` на WebView через `window.sshRemote`, активирует переключатель среды в композере (`Local Computer` + `Connect to SSH Host…`), выводит оба варианта в меню `+` сайдбара и в выпадающем списке `Select Project`, а также встраивает в модальное окно `Open SSH Host` информацию о текущем `sshd`-хосте устройства, копирование публичного ключа и браузер удалённых папок с pull/push синхронизацией в `$HOME/ssh-workspaces/`.
+6. **Слайдер усилий и тепловая карта контекста (`patch_effort_slider`, `patch_composer_ask_anything_and_context`, `patches/effort_context.js`)**:
+   - Заменяет вертикальный список уровней `Thinking effort` на тактильный слайдер `Effort <Level>` (`Faster` — `Smarter`) с мозаичной градиентной полосой в обоих представлениях меню моделей (мобильная шторка и десктопный поповер).
+   - Сокращает плейсхолдер поля ввода (`Kmd`) до `"Ask anything"`, добавляет справа от текста круговой индикатор заполнения контекста с `%` (`__agContextRingComp`) и по клику плавно раскрывает внутри карточки композера тепловую карту контекста (`__agContextHeatMapComp`) на основе живых данных `contextWindowMetadata` (`GetCascadeTrajectory` / `GetCascadeTrajectoryGeneratorMetadata`).
 
 ---
 
@@ -161,9 +174,15 @@ web/
 | `onUiError` | `(token: string, message: string) => void` | Передает критические фатальные ошибки JS в нативный логкат и экран ошибки. |
 | `setThemeByUser`| `(theme: string) => boolean` | Передает выбранную пользователем тему (`light`/`dark`) для обновления цвета системных баров Android. |
 | `onVisualThemeChanged` | `(theme: string) => void` | Сигнализирует о смене активного CSS-оформления. |
+| `setThemeVariant` | `(variant: string) => void` | Переключает вариант тёмной темы (`"halloween"` с цветом `#120d1a` или `""`) для статус-бара, навигации и сплэша Android. |
+| `getThemeVariant` | `() => string` | Возвращает текущий активный вариант темы (`"halloween"` или `""`). |
 | `getTheme` | `() => string` | Возвращает текущую системную тему устройства. |
 | `isDesktopMode` | `() => boolean` | Проверяет, включен ли режим широкого десктопного Viewport. |
 | `setDesktopMode`| `(enabled: boolean) => void` | Динамически переключает User-Agent и Viewport WebView между мобильным и десктопным режимами. |
+| `isSshHostEnabled` | `() => boolean` | Возвращает сохранённое состояние переключателя `SSH Host (sshd)`. |
+| `setSshHostEnabled` | `(token: string, enabled: boolean) => string` | Включает или останавливает нативный OpenSSH сервер (`sshd`) после проверки `blobBridgeToken` и возвращает JSON-статус. |
+| `getSshHostStatus` | `(token: string) => string` | Возвращает JSON-статус SSH-хоста (`running`, `port`, LAN IP, `adb_command`); поле `initial_password` выдаётся только при валидном `blobBridgeToken`. |
+| `sshRemoteCall` | `(token: string, callId: string, reqJson: string) => void` | Асинхронный токен-защищённый вызов `agy-ssh-remote` (`list_hosts`, `probe`, `ls`, `sync_pull`, `sync_push`, `forget`) с возвратом результата в `window.__agSshRemoteResolve`. |
 | `openDirectoryPicker` | `() => void` | Запускает системный диалог выбора папки (SAF Document Tree) для открытия проекта. |
 | `saveBlob` | `(token, base64, filename, mime) => void` | Безопасное сохранение сгенерированных веб-интерфейсом блобов в хранилище `Downloads`. |
 
@@ -184,6 +203,7 @@ web/
   - `touch-action: manipulation` на кнопках, ссылках и инпутах отключает браузерную 300-миллисекундную задержку двойного тапа.
   - `visualViewport.addEventListener('resize')` динамически пересчитывает переменную `--agy-vvh` в пикселях, предотвращая дергание поля чата при выезде клавиатуры IME.
   - Выборочный `transform: translateZ(0)` форсирует GPU-слои только для ключевых контейнеров скролла (`chat-container`, `.scrollable`), предотвращая исчерпание видеопамяти и зависания RenderThread на чипах ARM Mali.
+  - Правила `terminal-card-layout` (`flex-wrap: wrap`, `flex: 1 1 14rem`, `overflow-wrap: anywhere`, `padding-right: 2.75rem`) предотвращают сжатие командной строки в 1 символ на узких мобильных экранах в карточках `.group/terminal-card` и `.group/run-command`.
 - **`touch_model_menu.js`**:
   - Выпадающий список выбора моделей Antigravity в библиотеке Base UI открывает меню уровней размышления (Low / Medium / High) исключительно по hover-событию мыши.
   - На сенсорном экране тап приводил к мгновенному выбору модели по умолчанию без раскрытия настроек.
@@ -215,7 +235,7 @@ web/
 | **Избыточная двойная обертка IIFE** | `web/src.manifest`, `src/boot/theme-bootstrap.js` | Исходник `theme-bootstrap.js` уже имеет собственное замыкание `(function(){...})()`, а в манифесте объявлен как `bundle iife`. В итоге генерировался двойной вложенный IIFE. | **[Исправлено]** В `web/build.sh` добавлена проверка `is_already_iife`, предотвращающая повторное оборачивание уже закрытых фрагментов. |
 | **Зависимость от `/tmp` на Android** | `web/build.sh` (строка 28) | Вызов `mktemp "${TMPDIR:-/tmp}/..."` падал на Android при отсутствии `$TMPDIR` в окружении, так как каталога `/tmp` в системе нет. | **[Исправлено]** Заменено на переносимый и безопасный путь `${TMPDIR:-${HOME:-.}/.tmp}` с автоматическим созданием каталога. |
 | **Захардкоженный fallback CSRF** | `web/src/core/csrf.js` (строка 13) | Если токен не передан через `__AG_CSRF__` и отсутствует в DOM, используется константа `'agy-standalone-token'`. | Генерировать случайный UUID/Hex fallback-токен при инициализации вместо статической константы. |
-| **Несогласованность схемы порта в discovery** | `web/src/core/endpoints.js` (строка 50) | При парсинге URL-параметра `?port=` выставляется `ENDPOINTS.core_http = 'http://127.0.0.1:' + port;`, хотя ядро работает исключительно по HTTPS. | Заменить схему на `https://127.0.0.1:` для единообразия с TLS-транспортом. |
+| **Несогласованность схемы порта в discovery** | `web/src/core/endpoints.js` (строка 50) | При парсинге URL-параметра `?port=` выставляется `ENDPOINTS.core_http = 'http://127.0.0.1:' + port;`, хотя ядро работает исключительно по HTTPS. | **[Исправлено]** Схема заменена на `https://127.0.0.1:` для единообразия с TLS-транспортом. |
 | **Эмуляция событий тача через задержки** | `web/src/patches/touch_model_menu/` | Раскрытие меню моделей опирается на последовательность `setTimeout(..., 70)` и `setTimeout(..., 260)`. При сильной загрузке CPU задержки могут не успеть сработать. | Использовать MutationObserver или события смены фокуса для подтверждения открытия подменю. |
 
 ---

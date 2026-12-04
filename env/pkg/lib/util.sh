@@ -10,12 +10,34 @@ PKG_CACHE="$PKG_ROOT/cache"
 PKG_INDEX="$PKG_ROOT/index"
 PKG_ETC="$PREFIX/etc/pkg"
 
-# TLS trust: the overlay ships the bundle at $PREFIX/etc/tls/cert.pem. Termux's
-# curl is compiled with a /data/data/com.termux/... default, so point it at ours.
+# TLS trust & system proxy sync: prefer merged user+Mozilla bundle at
+# $HOME/etc/tls/cert.pem, falling back to $PREFIX/etc/tls/cert.pem.
+_pkg_home="${HOME:-$(dirname "$PREFIX")}"
+if [ -r "$_pkg_home/etc/proxy.env" ]; then
+    . "$_pkg_home/etc/proxy.env"
+fi
+export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,::1,.local}"
+export no_proxy="${no_proxy:-$NO_PROXY}"
+
 PKG_CERT="$PREFIX/etc/tls/cert.pem"
+if [ -s "$_pkg_home/etc/tls/cert.pem" ]; then
+    PKG_CERT="$_pkg_home/etc/tls/cert.pem"
+fi
+unset _pkg_home
 export SSL_CERT_FILE="$PKG_CERT"
 export CURL_CA_BUNDLE="$PKG_CERT"
+export REQUESTS_CA_BUNDLE="$PKG_CERT"
 export OPENSSL_CONF="${OPENSSL_CONF:-$PREFIX/etc/tls/openssl.cnf}"
+
+pkg_diagnose_curl_error() {
+    local rc="$1" url="$2"
+    case "$rc" in
+        6)  warn "DNS resolution failed for $url (check Wi-Fi/cellular DNS or resolv.conf)" ;;
+        5|7|56) warn "Connection/proxy failed for $url (HTTP_PROXY=${HTTP_PROXY:-direct})" ;;
+        28) warn "Connection timed out for $url" ;;
+        35|60|77) warn "TLS/certificate verification failed for $url (CA=$PKG_CERT)" ;;
+    esac
+}
 
 log()  { printf 'pkg: %s\n' "$*" >&2; }
 warn() { printf 'pkg: warn: %s\n' "$*" >&2; }

@@ -48,6 +48,14 @@ def resolve_gateway_url() -> str:
 
 DEFAULT_GATEWAY_URL = resolve_gateway_url()
 
+def _post_json(url: str, data: bytes) -> Dict[str, Any]:
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    # Never route localhost System Gateway IPC through an HTTP proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=1.0) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def send_command(command: str, payload: Dict[str, Any] = None, gateway_url: str = None) -> Dict[str, Any]:
     url = gateway_url or resolve_gateway_url()
     packet = {
@@ -55,19 +63,15 @@ def send_command(command: str, payload: Dict[str, Any] = None, gateway_url: str 
         "payload": payload or {}
     }
     data = json.dumps(packet).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    
+
     try:
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return _post_json(url, data)
     except (urllib.error.URLError, OSError) as e:
         # If default url was used, try the alternate port (45160 <-> 45161)
         if gateway_url is None:
             alt_url = "http://127.0.0.1:45160/gateway" if ":45161/" in url else "http://127.0.0.1:45161/gateway"
             try:
-                alt_req = urllib.request.Request(alt_url, data=data, headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(alt_req, timeout=1.0) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
+                return _post_json(alt_url, data)
             except Exception:
                 pass
         return {"ok": False, "fallback": True, "error": str(e), "packet": packet}
