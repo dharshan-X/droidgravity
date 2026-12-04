@@ -39,6 +39,7 @@ public final class EnvInstallScheduler {
                     // so bridges set the bionic env for each child only. Seeded
                     // packages can add commands, so refresh the bridge inventory after them.
                     ShellBridgeInstaller.install(rm, fresh || seeded);
+                    com.agy.ssh.SshHostManager.getInstance(rm.appContext()).onEnvReadyAsync();
                     Log.i(TAG, "env ready; bundle=" + manifest.bundleId
                             + " seeded=" + seeded + "; runtime/bin bridges refreshed");
                 } catch (Throwable e) {

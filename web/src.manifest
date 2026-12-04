@@ -62,6 +62,17 @@ src/patches/startup_ready/public-api.js
 bundle iife patches/side_panel_browser.js
 src/patches/side_panel_browser/wcv-bridge.js
 
+bundle iife patches/ssh_remote.js
+src/patches/ssh_remote/bridge.js
+src/patches/ssh_remote/ui.js
+src/patches/ssh_remote/install.js
+
+bundle iife patches/effort_context.js
+src/patches/effort_context/styles.js
+src/patches/effort_context/effort_slider.js
+src/patches/effort_context/context_data.js
+src/patches/effort_context/context_ring.js
+
 bundle iife patches/terminal_mobile.js
 src/patches/terminal_mobile/config.js
 src/patches/terminal_mobile/keys.js

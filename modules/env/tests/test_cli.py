@@ -22,6 +22,16 @@ class TestCli(unittest.TestCase):
         self.assertIn("notify", res.stdout)
         self.assertIn("wakelock", res.stdout)
         self.assertIn("clipboard", res.stdout)
+        self.assertIn("ssh", res.stdout)
+
+    def test_system_cli_ssh_status_json(self):
+        script = os.path.join(CLI_DIR, "agy_system.py")
+        env = os.environ.copy()
+        env["AGY_GATEWAY_URL"] = "http://127.0.0.1:59998/gateway"
+        res = subprocess.run([sys.executable, script, "--json", "ssh", "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data.get("packet", {}).get("command"), "ssh_status")
 
     def test_system_cli_info_json(self):
         script = os.path.join(CLI_DIR, "agy_system.py")

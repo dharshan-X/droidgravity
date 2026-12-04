@@ -28,7 +28,7 @@ PRIV_CMD_RE = re.compile(
 )
 
 SECRET_CMD_RE = re.compile(
-    r"(?:\$HOME|~|/data/(?:user/0|data)/[^/\s]+/files)/(?:\.gemini/(?!antigravity/persistent_terminals)|\.config(?:/|$)|runtime(?:/|$)|\.ssh(?:/|$)|\.gnupg(?:/|$))"
+    r"(?:\$HOME|~|/data/(?:user/0|data)/[^/\s]+/files)/(?:\.gemini/(?!antigravity/persistent_terminals)|\.config(?:/|$)|runtime(?:/|$)|\.ssh(?:/|$)|\.gnupg(?:/|$)|\.termux_authinfo(?:/|$)|etc/ssh(?:/|$))"
 )
 
 
@@ -491,7 +491,7 @@ def main() -> int:
                 proot_cmd.extend(["-b", f"{sys_dir}:{sys_dir}"])
 
         persist_dir = env["AGY_SANDBOX_PERSISTENT_DIR"]
-        for secret in (".gemini", ".config", "runtime", ".ssh", ".gnupg"):
+        for secret in (".gemini", ".config", "runtime", ".ssh", ".gnupg", ".termux_authinfo", os.path.join("etc", "ssh")):
             target_secret = os.path.join(home, secret)
             bind_proot_secret_mask(proot_cmd, stub_dir, target_secret, workspace, persist_dir)
 

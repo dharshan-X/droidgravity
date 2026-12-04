@@ -137,6 +137,54 @@ def cmd_clipboard(args):
             sys.exit(1)
 
 
+def cmd_ssh(args):
+    action = args.action
+    if action == "status":
+        res = commands.ssh_status()
+    elif action in ("start", "stop", "restart", "enable", "disable"):
+        res = commands.ssh_control(action)
+    elif action == "port":
+        if not args.value:
+            print("[ERROR] port value required", file=sys.stderr)
+            sys.exit(1)
+        res = commands.ssh_config(port=int(args.value))
+    elif action == "bind":
+        if not args.value:
+            print("[ERROR] bind scope required (all|local)", file=sys.stderr)
+            sys.exit(1)
+        res = commands.ssh_config(bind=args.value)
+    elif action == "add-key":
+        key = args.value or sys.stdin.read().strip()
+        res = commands.ssh_add_key(key)
+    elif action == "set-password":
+        pw = args.value if args.value is not None else sys.stdin.readline().rstrip("\r\n")
+        res = commands.ssh_set_password(pw)
+    else:
+        res = {"ok": False, "error": f"Unknown ssh action: {action}"}
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("ok"):
+        state = "running" if res.get("running") else "stopped"
+        print(f"=== Android SSH Host ({state}) ===")
+        print(f"  Enabled:       {res.get('enabled')}")
+        print(f"  Listen:        {res.get('bind', 'all')}:{res.get('port', 8022)}")
+        print(f"  User:          {res.get('user', '?')}")
+        if res.get("ips"):
+            print(f"  LAN IP(s):     {', '.join(res['ips'])}")
+        for c in res.get("connect_commands") or []:
+            print(f"  LAN Connect:   {c}")
+        if res.get("adb_command"):
+            print(f"  ADB Connect:   {res['adb_command']}")
+        if res.get("initial_password"):
+            print(f"  Initial Pass:  {res['initial_password']}")
+        if res.get("message"):
+            print(f"  Note:          {res['message']}")
+    else:
+        print(f"[ERROR] SSH command failed: {res.get('error', 'unknown error')}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Antigravity System Gateway Controller")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -181,6 +229,17 @@ def main():
     p_clip.add_argument("action", choices=["get", "set"])
     p_clip.add_argument("text", nargs="?", default="")
     p_clip.set_defaults(func=cmd_clipboard)
+
+    # ssh
+    p_ssh = subparsers.add_parser("ssh")
+    p_ssh.add_argument(
+        "action",
+        choices=["status", "start", "stop", "restart", "enable", "disable", "port", "bind", "add-key", "set-password"],
+        default="status",
+        nargs="?",
+    )
+    p_ssh.add_argument("value", nargs="?", default=None)
+    p_ssh.set_defaults(func=cmd_ssh)
 
     args = parser.parse_args()
     if hasattr(args, "func"):

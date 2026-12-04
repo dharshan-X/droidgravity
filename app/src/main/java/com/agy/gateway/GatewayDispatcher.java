@@ -104,6 +104,31 @@ public final class GatewayDispatcher {
                 return getSandboxAuditJson(payload.optInt("tail", 50));
             case "sandbox_config":
                 return handleSandboxConfig(payload);
+            case "ssh_status":
+                return com.agy.ssh.SshHostManager.getInstance(appContext).getStatusJson(true);
+            case "ssh_config":
+                return com.agy.ssh.SshHostManager.getInstance(appContext).configure(payload);
+            case "ssh_control":
+                return com.agy.ssh.SshHostManager.getInstance(appContext)
+                        .handleControl(optNonNullString(payload, "action", "status"));
+            case "ssh_add_key":
+                return com.agy.ssh.SshHostManager.getInstance(appContext)
+                        .addKey(optNonNullString(payload, "key", ""));
+            case "ssh_set_password":
+                return com.agy.ssh.SshHostManager.getInstance(appContext)
+                        .setPassword(optNonNullString(payload, "password", ""));
+            case "ssh_remote_hosts":
+                return dispatchSshRemote("list_hosts", payload);
+            case "ssh_remote_probe":
+                return dispatchSshRemote("probe", payload);
+            case "ssh_remote_ls":
+                return dispatchSshRemote("ls", payload);
+            case "ssh_remote_sync":
+                return dispatchSshRemote("sync_pull", payload);
+            case "ssh_remote_push":
+                return dispatchSshRemote("sync_push", payload);
+            case "ssh_remote_forget":
+                return dispatchSshRemote("forget", payload);
             default:
                 JSONObject err = new JSONObject();
                 try {
@@ -171,6 +196,28 @@ public final class GatewayDispatcher {
             } catch (Exception ignored) {}
         }
         return resp;
+    }
+
+    private static String optNonNullString(JSONObject payload, String key, String fallback) {
+        if (payload == null || !payload.has(key) || payload.isNull(key)) {
+            return fallback;
+        }
+        return payload.optString(key, fallback);
+    }
+
+    private JSONObject dispatchSshRemote(String action, JSONObject payload) {
+        try {
+            JSONObject req = new JSONObject(payload != null ? payload.toString() : "{}");
+            req.put("action", action);
+            return com.agy.ssh.SshHostManager.getInstance(appContext).handleRemoteAction(req);
+        } catch (Exception e) {
+            JSONObject err = new JSONObject();
+            try {
+                err.put("ok", false);
+                err.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+            return err;
+        }
     }
 
     public void releaseResources() {

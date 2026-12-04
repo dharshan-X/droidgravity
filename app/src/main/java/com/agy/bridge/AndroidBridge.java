@@ -125,6 +125,54 @@ public final class AndroidBridge {
     }
 
     @JavascriptInterface
+    public boolean isSshHostEnabled() {
+        return ui.isSshHostEnabled(appContext);
+    }
+
+    @JavascriptInterface
+    public String setSshHostEnabled(String token, boolean enabled) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"error\":\"unauthorized\"}";
+        }
+        return ui.setSshHostEnabled(appContext, enabled);
+    }
+
+    @JavascriptInterface
+    public String getSshHostStatus(String token) {
+        boolean authorized = matchesNativeBridgeToken(token);
+        return ui.getSshHostStatusJson(appContext, authorized);
+    }
+
+    @JavascriptInterface
+    public void sshRemoteCall(String token, final String callId, final String requestJson) {
+        final String qId = org.json.JSONObject.quote(callId == null ? "" : callId);
+        if (!matchesNativeBridgeToken(token)) {
+            ui.evaluateJs("window.__agSshRemoteResolve&&window.__agSshRemoteResolve("
+                    + qId + ",{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"unauthorized\"});");
+            return;
+        }
+        org.json.JSONObject req;
+        try {
+            req = (requestJson != null && !requestJson.trim().isEmpty())
+                    ? new org.json.JSONObject(requestJson)
+                    : new org.json.JSONObject();
+        } catch (Exception e) {
+            ui.evaluateJs("window.__agSshRemoteResolve&&window.__agSshRemoteResolve("
+                    + qId + ",{\"ok\":false,\"code\":\"BAD_REQUEST\",\"error\":\"invalid json\"});");
+            return;
+        }
+        com.agy.ssh.SshHostManager.getInstance(appContext).handleRemoteActionAsync(req,
+                new com.agy.ssh.SshHostManager.RemoteCallback() {
+                    @Override
+                    public void onComplete(org.json.JSONObject result) {
+                        String payload = result != null ? result.toString() : "{\"ok\":false}";
+                        ui.evaluateJs("window.__agSshRemoteResolve&&window.__agSshRemoteResolve("
+                                + qId + "," + payload + ");");
+                    }
+                });
+    }
+
+    @JavascriptInterface
     public String readClipboard(String token) {
         if (!matchesNativeBridgeToken(token)) {
             return "";

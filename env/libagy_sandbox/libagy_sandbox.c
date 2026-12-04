@@ -20,6 +20,11 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <pwd.h>
+#undef getpwnam
+#undef getpwuid
+#undef getpwuid_r
+#undef getpwnam_r
 #if defined(__has_include) && __has_include(<spawn.h>)
 #include <spawn.h>
 #else
@@ -34,6 +39,7 @@ typedef void *posix_spawnattr_t;
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -41,6 +47,9 @@ typedef void *posix_spawnattr_t;
 extern char **environ;
 
 static __thread int g_in_hook = 0;
+static __thread int g_in_init = 0;
+/* 0 = uninitialized, 1 = initializing, 2 = ready */
+static int g_init_state = 0;
 
 /* Real libc function pointers */
 static int (*real_open)(const char *, int, ...) = NULL;
@@ -86,10 +95,21 @@ static int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
 static ssize_t (*real_sendto)(int, const void *, size_t, int,
                               const struct sockaddr *, socklen_t) = NULL;
 static int (*real_bind)(int, const struct sockaddr *, socklen_t) = NULL;
+static int (*real_stat)(const char *, struct stat *) = NULL;
+static int (*real_lstat)(const char *, struct stat *) = NULL;
+static int (*real_fstatat)(int, const char *, struct stat *, int) = NULL;
+static int (*real_access)(const char *, int) = NULL;
+static int (*real_faccessat)(int, const char *, int, int) = NULL;
+static int (*real_chdir)(const char *) = NULL;
+static struct passwd *(*real_getpwuid)(uid_t) = NULL;
+static int (*real_getpwuid_r)(uid_t, struct passwd *, char *, size_t, struct passwd **) = NULL;
+static struct passwd *(*real_getpwnam)(const char *) = NULL;
+static int (*real_getpwnam_r)(const char *, struct passwd *, char *, size_t, struct passwd **) = NULL;
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 
 static void init_syms_impl(void) {
+    __atomic_store_n(&g_init_state, 1, __ATOMIC_RELAXED);
     real_open = dlsym(RTLD_NEXT, "open");
     real_open64 = dlsym(RTLD_NEXT, "open64");
     real_openat = dlsym(RTLD_NEXT, "openat");
@@ -126,10 +146,30 @@ static void init_syms_impl(void) {
     real_connect = dlsym(RTLD_NEXT, "connect");
     real_sendto = dlsym(RTLD_NEXT, "sendto");
     real_bind = dlsym(RTLD_NEXT, "bind");
+    real_stat = dlsym(RTLD_NEXT, "stat");
+    real_lstat = dlsym(RTLD_NEXT, "lstat");
+    real_fstatat = dlsym(RTLD_NEXT, "fstatat");
+    real_access = dlsym(RTLD_NEXT, "access");
+    real_faccessat = dlsym(RTLD_NEXT, "faccessat");
+    real_chdir = dlsym(RTLD_NEXT, "chdir");
+    real_getpwuid = dlsym(RTLD_NEXT, "getpwuid");
+    real_getpwuid_r = dlsym(RTLD_NEXT, "getpwuid_r");
+    real_getpwnam = dlsym(RTLD_NEXT, "getpwnam");
+    real_getpwnam_r = dlsym(RTLD_NEXT, "getpwnam_r");
+    __atomic_store_n(&g_init_state, 2, __ATOMIC_RELEASE);
+}
+
+static inline bool is_syms_ready(void) {
+    return __atomic_load_n(&g_init_state, __ATOMIC_ACQUIRE) == 2;
 }
 
 static inline void ensure_init(void) {
+    if (__builtin_expect(is_syms_ready() || g_in_init, 1)) {
+        return;
+    }
+    g_in_init = 1;
     pthread_once(&g_init_once, init_syms_impl);
+    g_in_init = 0;
 }
 
 __attribute__((constructor))
@@ -371,7 +411,7 @@ static bool check_path_allowed(int dirfd, const char *raw_path, bool is_write, c
     }
 
     /* Secret paths: block both read and write unless explicitly granted */
-    const char *secret_subs[] = { ".gemini", ".config", "runtime", ".ssh", ".gnupg", "logs/sandbox.jsonl" };
+    const char *secret_subs[] = { ".gemini", ".config", "runtime", ".ssh", ".gnupg", ".termux_authinfo", "etc/ssh", "logs/sandbox.jsonl" };
     char check_buf[PATH_MAX];
     for (size_t i = 0; i < sizeof(secret_subs) / sizeof(secret_subs[0]); i++) {
         snprintf(check_buf, sizeof(check_buf), "%s/%s", home_norm, secret_subs[i]);
@@ -454,9 +494,11 @@ static bool is_blocked_priv_exec(const char *path) {
     return false;
 }
 
-static bool rewrite_exec_path(const char *in, char *out, size_t out_sz) {
+static bool translate_termux_path(const char *in, char *out, size_t out_sz) {
     if (!in || !in[0]) return false;
     const char *prefix = get_prefix();
+    char home_buf[PATH_MAX];
+    const char *home = get_home(home_buf, sizeof(home_buf));
 
     static const char *const legacy_usr[] = {
         "/data/data/com.termux/files/usr",
@@ -470,21 +512,44 @@ static bool rewrite_exec_path(const char *in, char *out, size_t out_sz) {
         }
     }
 
+    static const char *const legacy_home[] = {
+        "/data/data/com.termux/files/home",
+        "/data/user/0/com.termux/files/home"
+    };
+    for (size_t i = 0; i < 2; i++) {
+        size_t l = strlen(legacy_home[i]);
+        if (strncmp(in, legacy_home[i], l) == 0 && (in[l] == '/' || in[l] == '\0')) {
+            snprintf(out, out_sz, "%s%s", home, in + l);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool rewrite_exec_path(const char *in, char *out, size_t out_sz) {
+    if (!in || !in[0]) return false;
+    const char *prefix = get_prefix();
+
+    if (translate_termux_path(in, out, out_sz)) {
+        return true;
+    }
+
+    int (*acc_fn)(const char *, int) = real_access ? real_access : access;
     if (strcmp(in, "/bin/bash") == 0 || strcmp(in, "/usr/bin/bash") == 0) {
         snprintf(out, out_sz, "%s/bin/bash", prefix);
-        if (access(out, X_OK) == 0) return true;
+        if (acc_fn(out, X_OK) == 0) return true;
         snprintf(out, out_sz, "/system/bin/sh");
         return true;
     }
     if (strcmp(in, "/bin/sh") == 0 || strcmp(in, "/usr/bin/sh") == 0) {
         snprintf(out, out_sz, "%s/bin/sh", prefix);
-        if (access(out, X_OK) == 0) return true;
+        if (acc_fn(out, X_OK) == 0) return true;
         snprintf(out, out_sz, "/system/bin/sh");
         return true;
     }
     if (strcmp(in, "/usr/bin/env") == 0 || strcmp(in, "/bin/env") == 0) {
         snprintf(out, out_sz, "%s/bin/env", prefix);
-        if (access(out, X_OK) == 0) return true;
+        if (acc_fn(out, X_OK) == 0) return true;
     }
     return false;
 }
@@ -545,39 +610,53 @@ static const char *rewrite_net_ro_path(const char *pathname, bool is_write, char
     char home_buf[PATH_MAX];
     const char *home = get_home(home_buf, sizeof(home_buf));
     const char *prefix = get_prefix();
+    int (*acc_fn)(const char *, int) = real_access ? real_access : access;
 
     if (strcmp(pathname, "/etc/resolv.conf") == 0 ||
-        strcmp(pathname, "/system/etc/resolv.conf") == 0 ||
-        strcmp(pathname, "/data/data/com.termux/files/usr/etc/resolv.conf") == 0) {
+        strcmp(pathname, "/system/etc/resolv.conf") == 0) {
         snprintf(out, out_sz, "%s/etc/resolv.conf", home);
-        if (access(out, R_OK) == 0) return out;
+        if (acc_fn(out, R_OK) == 0) return out;
         snprintf(out, out_sz, "%s/etc/resolv.conf", prefix);
-        if (access(out, R_OK) == 0) return out;
+        if (acc_fn(out, R_OK) == 0) return out;
         return pathname;
     }
     if (strcmp(pathname, "/etc/hosts") == 0 ||
-        strcmp(pathname, "/system/etc/hosts") == 0 ||
-        strcmp(pathname, "/data/data/com.termux/files/usr/etc/hosts") == 0) {
+        strcmp(pathname, "/system/etc/hosts") == 0) {
         snprintf(out, out_sz, "%s/etc/hosts", home);
-        if (access(out, R_OK) == 0) return out;
+        if (acc_fn(out, R_OK) == 0) return out;
         snprintf(out, out_sz, "%s/etc/hosts", prefix);
-        if (access(out, R_OK) == 0) return out;
+        if (acc_fn(out, R_OK) == 0) return out;
         return pathname;
     }
     if (strcmp(pathname, "/etc/ssl/certs/ca-certificates.crt") == 0 ||
-        strcmp(pathname, "/etc/ssl/cert.pem") == 0 ||
-        strcmp(pathname, "/data/data/com.termux/files/usr/etc/tls/cert.pem") == 0) {
+        strcmp(pathname, "/etc/ssl/cert.pem") == 0) {
         snprintf(out, out_sz, "%s/etc/tls/cert.pem", home);
-        if (access(out, R_OK) == 0) return out;
+        if (acc_fn(out, R_OK) == 0) return out;
         snprintf(out, out_sz, "%s/etc/tls/cert.pem", prefix);
-        if (access(out, R_OK) == 0) return out;
+        if (acc_fn(out, R_OK) == 0) return out;
         return pathname;
     }
     return pathname;
 }
 
+static bool prepare_fs_path(
+        int dirfd, const char *raw_path, bool is_write, const char *op,
+        char *trans_buf, size_t trans_sz,
+        char *ro_buf, size_t ro_sz,
+        const char **out_eff) {
+    const char *canon = raw_path;
+    if (raw_path && translate_termux_path(raw_path, trans_buf, trans_sz)) {
+        canon = trans_buf;
+    }
+    if (!check_path_allowed(dirfd, canon, is_write, op)) {
+        return false;
+    }
+    const char *ro = rewrite_net_ro_path(canon, is_write, ro_buf, ro_sz);
+    *out_eff = ro;
+    return true;
+}
+
 int open(const char *pathname, int flags, ...) {
-    ensure_init();
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap;
@@ -585,21 +664,25 @@ int open(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_openat, AT_FDCWD, pathname, flags, mode);
+    }
     bool wr = is_write_flags(flags);
-    char rwbuf[PATH_MAX];
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "open");
-        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, wr, "open", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
+    }
+    if (!real_open) {
+        return (int)syscall(SYS_openat, AT_FDCWD, eff, flags, mode);
     }
     return (flags & O_CREAT) ? real_open(eff, flags, mode) : real_open(eff, flags);
 }
 
 int open64(const char *pathname, int flags, ...) {
-    ensure_init();
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap;
@@ -607,21 +690,25 @@ int open64(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_openat, AT_FDCWD, pathname, flags, mode);
+    }
     bool wr = is_write_flags(flags);
-    char rwbuf[PATH_MAX];
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "open64");
-        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, wr, "open64", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
+    }
+    if (!real_open64) {
+        return (int)syscall(SYS_openat, AT_FDCWD, eff, flags, mode);
     }
     return (flags & O_CREAT) ? real_open64(eff, flags, mode) : real_open64(eff, flags);
 }
 
 int openat(int dirfd, const char *pathname, int flags, ...) {
-    ensure_init();
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap;
@@ -629,21 +716,25 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_openat, dirfd, pathname, flags, mode);
+    }
     bool wr = is_write_flags(flags);
-    char rwbuf[PATH_MAX];
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(dirfd, pathname, wr, "openat");
-        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
+        bool ok = prepare_fs_path(dirfd, pathname, wr, "openat", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
+    }
+    if (!real_openat) {
+        return (int)syscall(SYS_openat, dirfd, eff, flags, mode);
     }
     return (flags & O_CREAT) ? real_openat(dirfd, eff, flags, mode) : real_openat(dirfd, eff, flags);
 }
 
 int openat64(int dirfd, const char *pathname, int flags, ...) {
-    ensure_init();
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap;
@@ -651,52 +742,70 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_openat, dirfd, pathname, flags, mode);
+    }
     bool wr = is_write_flags(flags);
-    char rwbuf[PATH_MAX];
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(dirfd, pathname, wr, "openat64");
-        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
+        bool ok = prepare_fs_path(dirfd, pathname, wr, "openat64", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
+    }
+    if (!real_openat64) {
+        return (int)syscall(SYS_openat, dirfd, eff, flags, mode);
     }
     return (flags & O_CREAT) ? real_openat64(dirfd, eff, flags, mode) : real_openat64(dirfd, eff, flags);
 }
 
 int creat(const char *pathname, mode_t mode) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_openat, AT_FDCWD, pathname, O_CREAT | O_WRONLY | O_TRUNC, mode);
+    }
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, true, "creat");
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, true, "creat", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return real_creat(pathname, mode);
+    if (!real_creat) return (int)syscall(SYS_openat, AT_FDCWD, eff, O_CREAT | O_WRONLY | O_TRUNC, mode);
+    return real_creat(eff, mode);
 }
 
 int creat64(const char *pathname, mode_t mode) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_openat, AT_FDCWD, pathname, O_CREAT | O_WRONLY | O_TRUNC, mode);
+    }
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, true, "creat64");
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, true, "creat64", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return real_creat64(pathname, mode);
+    if (!real_creat64) return (int)syscall(SYS_openat, AT_FDCWD, eff, O_CREAT | O_WRONLY | O_TRUNC, mode);
+    return real_creat64(eff, mode);
 }
 
 FILE *fopen(const char *pathname, const char *mode) {
     ensure_init();
     bool wr = is_write_fopen_mode(mode);
-    char rwbuf[PATH_MAX];
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "fopen");
-        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, wr, "fopen", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return NULL;
+    }
+    if (!real_fopen) {
+        errno = ENOSYS;
+        return NULL;
     }
     return real_fopen(eff, mode);
 }
@@ -704,229 +813,400 @@ FILE *fopen(const char *pathname, const char *mode) {
 FILE *fopen64(const char *pathname, const char *mode) {
     ensure_init();
     bool wr = is_write_fopen_mode(mode);
-    char rwbuf[PATH_MAX];
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, wr, "fopen64");
-        if (ok) eff = rewrite_net_ro_path(pathname, wr, rwbuf, sizeof(rwbuf));
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, wr, "fopen64", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return NULL;
+    }
+    if (!real_fopen64) {
+        errno = ENOSYS;
+        return NULL;
     }
     return real_fopen64(eff, mode);
 }
 
 int unlink(const char *pathname) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_unlinkat, AT_FDCWD, pathname, 0);
+    }
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(AT_FDCWD, pathname, true, "unlink");
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, true, "unlink", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return real_unlink(pathname);
+    if (!real_unlink) return (int)syscall(SYS_unlinkat, AT_FDCWD, eff, 0);
+    return real_unlink(eff);
 }
 
 int unlinkat(int dirfd, const char *pathname, int flags) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_unlinkat, dirfd, pathname, flags);
+    }
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
-        bool ok = check_path_allowed(dirfd, pathname, true, "unlinkat");
+        bool ok = prepare_fs_path(dirfd, pathname, true, "unlinkat", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
     }
-    return real_unlinkat(dirfd, pathname, flags);
+    if (!real_unlinkat) return (int)syscall(SYS_unlinkat, dirfd, eff, flags);
+    return real_unlinkat(dirfd, eff, flags);
+}
+
+int stat(const char *pathname, struct stat *statbuf) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_newfstatat, AT_FDCWD, pathname, statbuf, 0);
+    }
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
+        g_in_hook = 1;
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, false, "stat", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
+        g_in_hook = 0;
+        if (!ok) return -1;
+    }
+    if (!real_stat) return (int)syscall(SYS_newfstatat, AT_FDCWD, eff, statbuf, 0);
+    return real_stat(eff, statbuf);
+}
+
+int lstat(const char *pathname, struct stat *statbuf) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_newfstatat, AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW);
+    }
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
+        g_in_hook = 1;
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, false, "lstat", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
+        g_in_hook = 0;
+        if (!ok) return -1;
+    }
+    if (!real_lstat) return (int)syscall(SYS_newfstatat, AT_FDCWD, eff, statbuf, AT_SYMLINK_NOFOLLOW);
+    return real_lstat(eff, statbuf);
+}
+
+int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_newfstatat, dirfd, pathname, statbuf, flags);
+    }
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
+        g_in_hook = 1;
+        bool ok = prepare_fs_path(dirfd, pathname, false, "fstatat", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
+        g_in_hook = 0;
+        if (!ok) return -1;
+    }
+    if (!real_fstatat) return (int)syscall(SYS_newfstatat, dirfd, eff, statbuf, flags);
+    return real_fstatat(dirfd, eff, statbuf, flags);
+}
+
+int access(const char *pathname, int mode) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_faccessat, AT_FDCWD, pathname, mode);
+    }
+    bool wr = (mode & W_OK) != 0;
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
+        g_in_hook = 1;
+        bool ok = prepare_fs_path(AT_FDCWD, pathname, wr, "access", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
+        g_in_hook = 0;
+        if (!ok) return -1;
+    }
+    if (!real_access) return (int)syscall(SYS_faccessat, AT_FDCWD, eff, mode);
+    return real_access(eff, mode);
+}
+
+int faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+#ifdef SYS_faccessat2
+        if (flags != 0) return (int)syscall(SYS_faccessat2, dirfd, pathname, mode, flags);
+#endif
+        return (int)syscall(SYS_faccessat, dirfd, pathname, mode);
+    }
+    bool wr = (mode & W_OK) != 0;
+    char tbuf[PATH_MAX], rwbuf[PATH_MAX];
+    const char *eff = pathname;
+    if (!g_in_hook && !g_in_init) {
+        g_in_hook = 1;
+        bool ok = prepare_fs_path(dirfd, pathname, wr, "faccessat", tbuf, sizeof(tbuf), rwbuf, sizeof(rwbuf), &eff);
+        g_in_hook = 0;
+        if (!ok) return -1;
+    }
+    if (!real_faccessat) {
+#ifdef SYS_faccessat2
+        if (flags != 0) return (int)syscall(SYS_faccessat2, dirfd, eff, mode, flags);
+#endif
+        return (int)syscall(SYS_faccessat, dirfd, eff, mode);
+    }
+    return real_faccessat(dirfd, eff, mode, flags);
+}
+
+int chdir(const char *path) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_chdir, path);
+    }
+    char tbuf[PATH_MAX];
+    const char *eff = path;
+    if (!g_in_hook && !g_in_init) {
+        g_in_hook = 1;
+        if (path && translate_termux_path(path, tbuf, sizeof(tbuf))) {
+            eff = tbuf;
+        }
+        g_in_hook = 0;
+    }
+    if (!real_chdir) return (int)syscall(SYS_chdir, eff);
+    return real_chdir(eff);
 }
 
 int rmdir(const char *pathname) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_unlinkat, AT_FDCWD, pathname, AT_REMOVEDIR);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, pathname, true, "rmdir");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_rmdir) return (int)syscall(SYS_unlinkat, AT_FDCWD, pathname, AT_REMOVEDIR);
     return real_rmdir(pathname);
 }
 
 int mkdir(const char *pathname, mode_t mode) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_mkdirat, AT_FDCWD, pathname, mode);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, pathname, true, "mkdir");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_mkdir) return (int)syscall(SYS_mkdirat, AT_FDCWD, pathname, mode);
     return real_mkdir(pathname, mode);
 }
 
 int mkdirat(int dirfd, const char *pathname, mode_t mode) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_mkdirat, dirfd, pathname, mode);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(dirfd, pathname, true, "mkdirat");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_mkdirat) return (int)syscall(SYS_mkdirat, dirfd, pathname, mode);
     return real_mkdirat(dirfd, pathname, mode);
 }
 
 int rename(const char *oldpath, const char *newpath) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_renameat2, AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, oldpath, true, "rename") &&
                   check_path_allowed(AT_FDCWD, newpath, true, "rename");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_rename) return (int)syscall(SYS_renameat2, AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
     return real_rename(oldpath, newpath);
 }
 
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, 0);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(olddirfd, oldpath, true, "renameat") &&
                   check_path_allowed(newdirfd, newpath, true, "renameat");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_renameat) return (int)syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, 0);
     return real_renameat(olddirfd, oldpath, newdirfd, newpath);
 }
 
 int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, flags);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(olddirfd, oldpath, true, "renameat2") &&
                   check_path_allowed(newdirfd, newpath, true, "renameat2");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_renameat2) return (int)syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, flags);
     return real_renameat2(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
 int chmod(const char *pathname, mode_t mode) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_fchmodat, AT_FDCWD, pathname, mode);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, pathname, true, "chmod");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_chmod) return (int)syscall(SYS_fchmodat, AT_FDCWD, pathname, mode);
     return real_chmod(pathname, mode);
 }
 
 int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_fchmodat, dirfd, pathname, mode);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(dirfd, pathname, true, "fchmodat");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_fchmodat) return (int)syscall(SYS_fchmodat, dirfd, pathname, mode);
     return real_fchmodat(dirfd, pathname, mode, flags);
 }
 
 int chown(const char *pathname, uid_t owner, gid_t group) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_fchownat, AT_FDCWD, pathname, owner, group, 0);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, pathname, true, "chown");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_chown) return (int)syscall(SYS_fchownat, AT_FDCWD, pathname, owner, group, 0);
     return real_chown(pathname, owner, group);
 }
 
 int lchown(const char *pathname, uid_t owner, gid_t group) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_fchownat, AT_FDCWD, pathname, owner, group, AT_SYMLINK_NOFOLLOW);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, pathname, true, "lchown");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_lchown) return (int)syscall(SYS_fchownat, AT_FDCWD, pathname, owner, group, AT_SYMLINK_NOFOLLOW);
     return real_lchown(pathname, owner, group);
 }
 
 int fchownat(int dirfd, const char *pathname, uid_t owner, gid_t group, int flags) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_fchownat, dirfd, pathname, owner, group, flags);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(dirfd, pathname, true, "fchownat");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_fchownat) return (int)syscall(SYS_fchownat, dirfd, pathname, owner, group, flags);
     return real_fchownat(dirfd, pathname, owner, group, flags);
 }
 
 int symlink(const char *target, const char *linkpath) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_symlinkat, target, AT_FDCWD, linkpath);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, linkpath, true, "symlink");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_symlink) return (int)syscall(SYS_symlinkat, target, AT_FDCWD, linkpath);
     return real_symlink(target, linkpath);
 }
 
 int symlinkat(const char *target, int newdirfd, const char *linkpath) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_symlinkat, target, newdirfd, linkpath);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(newdirfd, linkpath, true, "symlinkat");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_symlinkat) return (int)syscall(SYS_symlinkat, target, newdirfd, linkpath);
     return real_symlinkat(target, newdirfd, linkpath);
 }
 
 int link(const char *oldpath, const char *newpath) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_linkat, AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, oldpath, false, "link") &&
                   check_path_allowed(AT_FDCWD, newpath, true, "link");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_link) return (int)syscall(SYS_linkat, AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
     return real_link(oldpath, newpath);
 }
 
 int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_linkat, olddirfd, oldpath, newdirfd, newpath, flags);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(olddirfd, oldpath, false, "linkat") &&
                   check_path_allowed(newdirfd, newpath, true, "linkat");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_linkat) return (int)syscall(SYS_linkat, olddirfd, oldpath, newdirfd, newpath, flags);
     return real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
 int truncate(const char *pathname, off_t length) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_truncate, pathname, length);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, pathname, true, "truncate");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_truncate) return (int)syscall(SYS_truncate, pathname, length);
     return real_truncate(pathname, length);
 }
 
 int truncate64(const char *pathname, off64_t length) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_truncate, pathname, length);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_path_allowed(AT_FDCWD, pathname, true, "truncate64");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_truncate64) return (int)syscall(SYS_truncate, pathname, length);
     return real_truncate64(pathname, length);
 }
 
@@ -1038,10 +1318,12 @@ static bool pre_exec_guard(const char *op, const char *pathname, char *rewritten
 }
 
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
-    ensure_init();
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_execve, pathname, argv, envp);
+    }
     char rewritten[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = pre_exec_guard("execve", pathname, rewritten, sizeof(rewritten), &eff);
         g_in_hook = 0;
@@ -1049,7 +1331,7 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     }
     char **heap_env = NULL;
     char *const *eff_env = build_sandbox_envp(envp, &heap_env);
-    int rc = real_execve(eff, argv, eff_env);
+    int rc = real_execve ? real_execve(eff, argv, eff_env) : (int)syscall(SYS_execve, eff, argv, eff_env);
     int saved = errno;
     free_sandbox_envp(envp, heap_env);
     errno = saved;
@@ -1060,11 +1342,15 @@ int execv(const char *pathname, char *const argv[]) {
     ensure_init();
     char rewritten[PATH_MAX];
     const char *eff = pathname;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = pre_exec_guard("execv", pathname, rewritten, sizeof(rewritten), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
+    }
+    if (!real_execv) {
+        errno = ENOSYS;
+        return -1;
     }
     return real_execv(eff, argv);
 }
@@ -1073,11 +1359,15 @@ int execvp(const char *file, char *const argv[]) {
     ensure_init();
     char rewritten[PATH_MAX];
     const char *eff = file;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = pre_exec_guard("execvp", file, rewritten, sizeof(rewritten), &eff);
         g_in_hook = 0;
         if (!ok) return -1;
+    }
+    if (!real_execvp) {
+        errno = ENOSYS;
+        return -1;
     }
     return real_execvp(eff, argv);
 }
@@ -1086,7 +1376,7 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     ensure_init();
     char rewritten[PATH_MAX];
     const char *eff = file;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = pre_exec_guard("execvpe", file, rewritten, sizeof(rewritten), &eff);
         g_in_hook = 0;
@@ -1094,7 +1384,12 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     }
     char **heap_env = NULL;
     char *const *eff_env = build_sandbox_envp(envp, &heap_env);
-    int rc = real_execvpe(eff, argv, eff_env);
+    int rc = -1;
+    if (real_execvpe) {
+        rc = real_execvpe(eff, argv, eff_env);
+    } else {
+        errno = ENOSYS;
+    }
     int saved = errno;
     free_sandbox_envp(envp, heap_env);
     errno = saved;
@@ -1108,7 +1403,7 @@ int posix_spawn(pid_t *pid, const char *path,
     ensure_init();
     char rewritten[PATH_MAX];
     const char *eff = path;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = pre_exec_guard("posix_spawn", path, rewritten, sizeof(rewritten), &eff);
         g_in_hook = 0;
@@ -1116,7 +1411,7 @@ int posix_spawn(pid_t *pid, const char *path,
     }
     char **heap_env = NULL;
     char *const *eff_env = build_sandbox_envp(envp, &heap_env);
-    int rc = real_posix_spawn(pid, eff, file_actions, attrp, argv, eff_env);
+    int rc = real_posix_spawn ? real_posix_spawn(pid, eff, file_actions, attrp, argv, eff_env) : ENOSYS;
     free_sandbox_envp(envp, heap_env);
     return rc;
 }
@@ -1128,7 +1423,7 @@ int posix_spawnp(pid_t *pid, const char *file,
     ensure_init();
     char rewritten[PATH_MAX];
     const char *eff = file;
-    if (!g_in_hook) {
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = pre_exec_guard("posix_spawnp", file, rewritten, sizeof(rewritten), &eff);
         g_in_hook = 0;
@@ -1136,7 +1431,7 @@ int posix_spawnp(pid_t *pid, const char *file,
     }
     char **heap_env = NULL;
     char *const *eff_env = build_sandbox_envp(envp, &heap_env);
-    int rc = real_posix_spawnp(pid, eff, file_actions, attrp, argv, eff_env);
+    int rc = real_posix_spawnp ? real_posix_spawnp(pid, eff, file_actions, attrp, argv, eff_env) : ENOSYS;
     free_sandbox_envp(envp, heap_env);
     return rc;
 }
@@ -1144,35 +1439,107 @@ int posix_spawnp(pid_t *pid, const char *file,
 /* ---- Network Hooks ---- */
 
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_connect, sockfd, addr, addrlen);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_net_allowed(sockfd, addr, addrlen, "connect");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_connect) return (int)syscall(SYS_connect, sockfd, addr, addrlen);
     return real_connect(sockfd, addr, addrlen);
 }
 
 ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
                const struct sockaddr *dest_addr, socklen_t addrlen) {
-    ensure_init();
-    if (dest_addr && !g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (ssize_t)syscall(SYS_sendto, sockfd, buf, len, flags, dest_addr, addrlen);
+    }
+    if (dest_addr && !g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_net_allowed(sockfd, dest_addr, addrlen, "sendto");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_sendto) return (ssize_t)syscall(SYS_sendto, sockfd, buf, len, flags, dest_addr, addrlen);
     return real_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
 }
 
 int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    ensure_init();
-    if (!g_in_hook) {
+    if (__builtin_expect(!is_syms_ready(), 0)) {
+        return (int)syscall(SYS_bind, sockfd, addr, addrlen);
+    }
+    if (!g_in_hook && !g_in_init) {
         g_in_hook = 1;
         bool ok = check_net_allowed(sockfd, addr, addrlen, "bind");
         g_in_hook = 0;
         if (!ok) return -1;
     }
+    if (!real_bind) return (int)syscall(SYS_bind, sockfd, addr, addrlen);
     return real_bind(sockfd, addr, addrlen);
+}
+
+/* ---- Passwd Lookup Overrides (Android/Termux Home & Shell Normalization) ---- */
+
+static pthread_mutex_t g_pw_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_pw_home[PATH_MAX] = "";
+static char g_pw_shell[PATH_MAX] = "";
+
+static void patch_passwd_struct(struct passwd *pw) {
+    if (!pw || pw->pw_uid != getuid()) return;
+    pthread_mutex_lock(&g_pw_lock);
+    char home_buf[PATH_MAX];
+    const char *home = get_home(home_buf, sizeof(home_buf));
+    const char *prefix = get_prefix();
+    if (home && home[0] == '/') {
+        snprintf(g_pw_home, sizeof(g_pw_home), "%s", home);
+        pw->pw_dir = g_pw_home;
+    }
+    char sh_cand[PATH_MAX];
+    int (*acc_fn)(const char *, int) = real_access ? real_access : access;
+    snprintf(sh_cand, sizeof(sh_cand), "%s/bin/bash", prefix);
+    if (acc_fn(sh_cand, X_OK) == 0) {
+        snprintf(g_pw_shell, sizeof(g_pw_shell), "%s", sh_cand);
+        pw->pw_shell = g_pw_shell;
+    } else if (acc_fn("/system/bin/sh", X_OK) == 0) {
+        snprintf(g_pw_shell, sizeof(g_pw_shell), "/system/bin/sh");
+        pw->pw_shell = g_pw_shell;
+    }
+    pthread_mutex_unlock(&g_pw_lock);
+}
+
+struct passwd *getpwuid(uid_t uid) {
+    ensure_init();
+    struct passwd *pw = real_getpwuid ? real_getpwuid(uid) : NULL;
+    patch_passwd_struct(pw);
+    return pw;
+}
+
+int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
+    ensure_init();
+    if (!real_getpwuid_r) return ENOSYS;
+    int rc = real_getpwuid_r(uid, pwd, buf, buflen, result);
+    if (rc == 0 && result && *result) {
+        patch_passwd_struct(*result);
+    }
+    return rc;
+}
+
+struct passwd *getpwnam(const char *name) {
+    ensure_init();
+    struct passwd *pw = real_getpwnam ? real_getpwnam(name) : NULL;
+    patch_passwd_struct(pw);
+    return pw;
+}
+
+int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
+    ensure_init();
+    if (!real_getpwnam_r) return ENOSYS;
+    int rc = real_getpwnam_r(name, pwd, buf, buflen, result);
+    if (rc == 0 && result && *result) {
+        patch_passwd_struct(*result);
+    }
+    return rc;
 }

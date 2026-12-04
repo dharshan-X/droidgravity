@@ -40,5 +40,9 @@ grep -Fq 'terminal-card-layout' "$TMP/web/generated/patches/web_optimizations.js
 grep -Fq 'halloween-theme' "$TMP/web/generated/patches/theme_sync.js" || { echo "missing halloween-theme rule" >&2; exit 1; }
 grep -Fq 'ag-halloween-fx' "$TMP/web/generated/patches/theme_sync.js" || { echo "missing ag-halloween-fx visuals" >&2; exit 1; }
 grep -Fq 'data-ag-halloween' "$TMP/web/generated/boot/theme-bootstrap.js" || { echo "missing data-ag-halloween bootstrap" >&2; exit 1; }
+grep -Fq 'window.sshRemote' "$TMP/web/generated/patches/ssh_remote.js" || { echo "missing window.sshRemote bundle" >&2; exit 1; }
+grep -Fq '__agEffortSliderComp' "$TMP/web/generated/patches/effort_context.js" || { echo "missing __agEffortSliderComp bundle" >&2; exit 1; }
+grep -Fq '__agContextRingComp' "$TMP/web/generated/patches/effort_context.js" || { echo "missing __agContextRingComp bundle" >&2; exit 1; }
+grep -Fq '__agContextHeatMapComp' "$TMP/web/generated/patches/effort_context.js" || { echo "missing __agContextHeatMapComp bundle" >&2; exit 1; }
 
 echo "web build selftest: OK"

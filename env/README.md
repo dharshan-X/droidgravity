@@ -30,6 +30,8 @@ env/
 │   │   ├── agy-notify      # Утилита управления системными уведомлениями Android
 │   │   ├── agy-run         # Запуск скриптов на noexec-разделах (/storage/emulated/0)
 │   │   ├── agy-sandbox     # Двухуровневая Android-песочница (Tier 1 LD_PRELOAD + Tier 2 proot)
+│   │   ├── agy-ssh         # Менеджер нативного OpenSSH хоста (sshd, ключи, пароли, порт)
+│   │   ├── agy-ssh-remote  # Исходящий SSH-клиент (~/.ssh/config, обзор каталогов, pull/push проектов)
 │   │   ├── agy-upgrade     # Менеджер безопасного обновления, бэкапа и миграций
 │   │   ├── rish            # Клиент Shizuku для привилегированного шелла (uid=2000)
 │   │   └── cs              # Заглушка для language server
@@ -49,7 +51,7 @@ env/
 │       ├── libagy_sandbox.so # Bionic LD_PRELOAD: posix_spawn/execve фикс + охрана песочницы
 │       └── daemon/         # Модули Python для реализации agy-daemon
 ├── libagy_sandbox/         # Исходники и сборка libagy_sandbox.so (ARMv8.0-A Bionic)
-├── seed-packages.txt       # Авто-устанавливаемые CLI пакеты (ripgrep, jq, fd, proot)
+├── seed-packages.txt       # Авто-устанавливаемые CLI пакеты (ripgrep, jq, fd, proot, openssh, openssh-sftp-server)
 ├── pkg/                    # Автономный пакетный менеджер pkg (Bash + AWK)
 │   ├── pkg                 # Исполняемый интерфейс командной строки (CLI)
 │   └── lib/                # Модульная библиотека функций pkg
@@ -279,9 +281,15 @@ bash env/tests/e3
 
 # 4. Тесты Bionic/proot песочницы, сетевой изоляции и редиректов /etc
 python3 env/tests/test_sandbox.py
+
+# 5. Тесты нативного OpenSSH хоста (agy-ssh, пароли, ключи, SFTP, SetEnv)
+python3 env/tests/test_ssh_host.py
+
+# 6. Тесты исходящего SSH-клиента и синхронизации проектов (agy-ssh-remote)
+python3 env/tests/test_ssh_remote.py
 ```
 
-### Сетевые гарантии Bionic-окружения и Sandbox (`00-env.sh`, `pkg`, `agy-sandbox`, `libagy_sandbox.so`)
+### Сетевые гарантии Bionic-окружения и Sandbox (`00-env.sh`, `pkg`, `agy-sandbox`, `libagy_sandbox.so`, `agy-ssh`)
 - **`00-env.sh` & `pkg`**: сбрасывают унаследованный от ядра `GODEBUG=netdns=go` на `netdns=cgo` для корректной работы Bionic Go CLI (`gh`) через Android `netd`; подхватывают `$HOME/etc/proxy.env`, выставляют `NO_PROXY=127.0.0.1,localhost,::1,.local`, предпочитают единый CA-бандл `$HOME/etc/tls/cert.pem` (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `NODE_EXTRA_CA_CERTS`) и выводят диагностику ошибок DNS/Proxy/TLS в `pkg`.
-- **`libagy_sandbox.so`**: перенаправляет read-only открытия `/etc/resolv.conf`, `/etc/hosts`, `/etc/ssl/cert.pem`, `/etc/ssl/certs/ca-certificates.crt` и устаревших путей `com.termux` на актуальные файлы в `$HOME/etc` / `$PREFIX/etc`.
-- **`agy-sandbox` (Tier 1 & Tier 2 `proot`)**: дедуплицирует `LD_PRELOAD` по имени библиотеки, передает `PROOT_TMP_DIR` и `PROOT_LOADER`/`PROOT_LOADER_32`, защищает workspace внутри `.gemini` от затирания маскировкой секретов и монтирует `resolv.conf`, `hosts` и CA-бандл внутрь гостевого `/etc`.
+- **`libagy_sandbox.so`**: перенаправляет read-only открытия `/etc/resolv.conf`, `/etc/hosts`, `/etc/ssl/cert.pem`, `/etc/ssl/certs/ca-certificates.crt`, а также устаревшие пути `com.termux` (`stat`/`lstat`/`fstatat`/`access`/`faccessat`/`chdir`/`open*`/`fopen*`) и `getpwuid*`/`getpwnam*` на актуальные пути `$HOME` и `$PREFIX` (без deadlocks на `DT_INIT_ARRAY` `libc.so` за счёт сырого syscall-пути до готовности конструктора), блокируя доступ агентов к секретам `.termux_authinfo` и `etc/ssh/`.
+- **`agy-ssh` & `agy-sandbox`**: `agy-ssh` управляет локальным `sshd` (`$HOME/etc/ssh/sshd_config`, порт `8022` на `0.0.0.0`/`::`, ключи хоста, `authorized_keys`, пароль в `.termux_authinfo` и одноразовый `initial_password`), а `agy-sandbox` защищает `.termux_authinfo` и `etc/ssh/` от чтения в обоих уровнях песочницы.

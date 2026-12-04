@@ -51,6 +51,31 @@ class TestBridge(unittest.TestCase):
         self.assertTrue(callable(commands.clipboard_get))
         self.assertTrue(callable(commands.system_info))
         self.assertTrue(callable(commands.network_status))
+        self.assertTrue(callable(commands.ssh_status))
+        self.assertTrue(callable(commands.ssh_control))
+        self.assertTrue(callable(commands.ssh_config))
+        self.assertTrue(callable(commands.ssh_add_key))
+        self.assertTrue(callable(commands.ssh_set_password))
+        self.assertTrue(callable(commands.ssh_remote_hosts))
+        self.assertTrue(callable(commands.ssh_remote_ls))
+        self.assertTrue(callable(commands.ssh_remote_sync))
+        self.assertTrue(callable(commands.ssh_remote_push))
+
+    def test_07_ssh_commands_fallback_packets(self):
+        offline_url = "http://127.0.0.1:59998/gateway"
+        res_st = client.send_command("ssh_status", {}, gateway_url=offline_url)
+        self.assertIn("fallback", res_st)
+        self.assertEqual(res_st["packet"]["command"], "ssh_status")
+
+        res_cfg = client.send_command("ssh_config", {"port": 2222, "bind": "local"}, gateway_url=offline_url)
+        self.assertEqual(res_cfg["packet"]["command"], "ssh_config")
+        self.assertEqual(res_cfg["packet"]["payload"]["port"], 2222)
+        self.assertEqual(res_cfg["packet"]["payload"]["bind"], "local")
+
+        res_rem = client.send_command("ssh_remote_ls", {"host": "devbox", "path": "/tmp"}, gateway_url=offline_url)
+        self.assertEqual(res_rem["packet"]["command"], "ssh_remote_ls")
+        self.assertEqual(res_rem["packet"]["payload"]["host"], "devbox")
+        self.assertEqual(res_rem["packet"]["payload"]["path"], "/tmp")
 
     def test_06_loopback_client_bypasses_http_proxy(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer

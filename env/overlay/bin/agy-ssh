@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""
+agy-ssh - Native OpenSSH host (sshd) manager for Antigravity on Android.
+
+Manages host keys, $HOME/.ssh/authorized_keys, password auth ($HOME/.termux_authinfo),
+sshd_config generation, and sshd daemon lifecycle using libagy_sandbox.so for Bionic
+Termux path compatibility without requiring root.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import pwd
+import secrets
+import shutil
+import signal
+import socket
+import string
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULT_PORT = 8022
+MIN_PORT = 1024
+MAX_PORT = 65535
+RESERVED_PORTS = frozenset({45157, 45158, 45159, 45160, 45161})
+KEY_PREFIXES = (
+    "ssh-ed25519 ",
+    "ssh-rsa ",
+    "ecdsa-sha2-nistp256 ",
+    "ecdsa-sha2-nistp384 ",
+    "ecdsa-sha2-nistp521 ",
+    "sk-ssh-ed25519@openssh.com ",
+    "sk-ecdsa-sha2-nistp256@openssh.com ",
+)
+HOST_KEY_TYPES = ("ed25519", "ecdsa", "rsa")
+
+
+class SshError(RuntimeError):
+    """Domain error surfaced cleanly to CLI callers."""
+
+
+def get_paths() -> dict[str, Path]:
+    """Resolve dynamic PREFIX, HOME, SSH config/state, and library paths."""
+    env_prefix = os.environ.get("PREFIX", "").strip()
+    prefix = Path(env_prefix) if env_prefix.startswith("/") else Path(__file__).resolve().parent.parent
+    env_home = (os.environ.get("AGY_SSH_HOME") or os.environ.get("HOME") or "").strip()
+    home = Path(env_home) if env_home.startswith("/") else prefix.parent
+    ssh_etc = home / "etc" / "ssh"
+    user_ssh = home / ".ssh"
+    sandbox_override = os.environ.get("AGY_SANDBOX_LIB", "").strip()
+    sandbox_so = Path(sandbox_override) if sandbox_override.startswith("/") else (prefix / "lib" / "libagy_sandbox.so")
+    if not sandbox_so.is_file():
+        candidate = Path(__file__).resolve().parent.parent / "lib" / "libagy_sandbox.so"
+        if candidate.is_file():
+            sandbox_so = candidate
+    return {
+        "prefix": prefix,
+        "home": home,
+        "ssh_etc": ssh_etc,
+        "user_ssh": user_ssh,
+        "authorized_keys": user_ssh / "authorized_keys",
+        "authinfo": home / ".termux_authinfo",
+        "initial_password": ssh_etc / "initial_password",
+        "config_json": ssh_etc / "config.json",
+        "sshd_config": ssh_etc / "sshd_config",
+        "pid_file": ssh_etc / "sshd.pid",
+        "log_file": ssh_etc / "sshd.log",
+        "sandbox_so": sandbox_so,
+    }
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def _current_username() -> str:
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        return os.environ.get("USER") or f"u0_a{os.getuid() % 10000}"
+
+
+def validate_port(port: int) -> int:
+    if port < MIN_PORT or port > MAX_PORT:
+        raise SshError(f"Port must be between {MIN_PORT} and {MAX_PORT} (got {port})")
+    if port in RESERVED_PORTS:
+        raise SshError(f"Port {port} is reserved for Antigravity core services")
+    return port
+
+
+def normalize_bind(bind_mode: str) -> str:
+    val = (bind_mode or "").strip().lower()
+    if val in ("all", "any", "0.0.0.0"):
+        return "all"
+    if val in ("local", "loopback", "127.0.0.1"):
+        return "local"
+    raise SshError(f"Invalid bind mode '{bind_mode}' (expected 'all' or 'local')")
+
+
+def load_config(paths: dict[str, Path]) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "enabled": True,
+        "port": DEFAULT_PORT,
+        "bind": "all",
+        "password_auth": True,
+        "pubkey_auth": True,
+    }
+    cfg_file = paths["config_json"]
+    if cfg_file.is_file():
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if isinstance(raw.get("enabled"), bool):
+                    cfg["enabled"] = raw["enabled"]
+                if isinstance(raw.get("port"), int):
+                    try:
+                        cfg["port"] = validate_port(raw["port"])
+                    except SshError:
+                        pass
+                if isinstance(raw.get("bind"), str):
+                    try:
+                        cfg["bind"] = normalize_bind(raw["bind"])
+                    except SshError:
+                        pass
+                if isinstance(raw.get("password_auth"), bool):
+                    cfg["password_auth"] = raw["password_auth"]
+                if isinstance(raw.get("pubkey_auth"), bool):
+                    cfg["pubkey_auth"] = raw["pubkey_auth"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return cfg
+
+
+def save_config(paths: dict[str, Path], cfg: dict[str, Any]) -> None:
+    paths["ssh_etc"].mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(paths["ssh_etc"], 0o700)
+    except OSError:
+        pass
+    _atomic_write_text(paths["config_json"], json.dumps(cfg, indent=2) + "\n", mode=0o600)
+
+
+def build_child_env(paths: dict[str, Path]) -> dict[str, str]:
+    prefix = str(paths["prefix"])
+    home = str(paths["home"])
+    env = os.environ.copy()
+    env["HOME"] = home
+    env["PREFIX"] = prefix
+    env["TERMUX__PREFIX"] = prefix
+    env["TERMUX__ROOTFS"] = "/"
+    env["TERMUX_APP__DATA_DIR"] = home
+    env["TMPDIR"] = f"{prefix}/tmp"
+    env["PATH"] = f"{prefix}/bin:/system/bin"
+    env["LD_LIBRARY_PATH"] = f"{prefix}/lib"
+    env["TERM"] = env.get("TERM") or "xterm-256color"
+    terminfo = paths["prefix"] / "share" / "terminfo"
+    if terminfo.is_dir():
+        env["TERMINFO"] = str(terminfo)
+
+    preload_parts: list[str] = []
+    if paths["sandbox_so"].is_file():
+        preload_parts.append(str(paths["sandbox_so"]))
+    termux_exec = paths["prefix"] / "lib" / "libtermux-exec.so"
+    if termux_exec.is_file():
+        preload_parts.append(str(termux_exec))
+    if preload_parts:
+        env["LD_PRELOAD"] = ":".join(preload_parts)
+    else:
+        env.pop("LD_PRELOAD", None)
+    return env
+
+
+def _generate_random_password(length: int = 16) -> str:
+    alphabet = string.ascii_letters + string.digits + "-_@#"
+    # Avoid ambiguous chars (0/O, 1/l/I) for readable copying in UI.
+    unambiguous = "".join(ch for ch in alphabet if ch not in "0O1lI")
+    return "".join(secrets.choice(unambiguous) for _ in range(length))
+
+
+def _apply_passwd(paths: dict[str, Path], password: str) -> None:
+    passwd_bin = paths["prefix"] / "bin" / "passwd"
+    if not passwd_bin.is_file():
+        raise SshError(f"passwd binary not found at {passwd_bin}")
+    if not password or "\n" in password or "\r" in password:
+        raise SshError("Password cannot be empty or contain newlines")
+    payload = f"{password}\n{password}\n".encode("utf-8")
+    res = subprocess.run(
+        [str(passwd_bin)],
+        input=payload,
+        env=build_child_env(paths),
+        capture_output=True,
+        timeout=15,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode(errors="replace").strip() or res.stdout.decode(errors="replace").strip()
+        raise SshError(f"Failed to set SSH password (exit {res.returncode}): {err}")
+    if paths["authinfo"].is_file():
+        os.chmod(paths["authinfo"], 0o600)
+
+
+def ensure_setup(paths: dict[str, Path]) -> dict[str, Any]:
+    """Ensure directories, host keys, authorized_keys, config.json, and initial password exist."""
+    paths["home"].mkdir(parents=True, exist_ok=True)
+    paths["ssh_etc"].mkdir(parents=True, exist_ok=True)
+    paths["user_ssh"].mkdir(parents=True, exist_ok=True)
+    for d in (paths["ssh_etc"], paths["user_ssh"]):
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+    cfg = load_config(paths)
+    if not paths["config_json"].is_file():
+        save_config(paths, cfg)
+
+    auth_keys = paths["authorized_keys"]
+    if not auth_keys.exists():
+        _atomic_write_text(auth_keys, "", mode=0o600)
+    else:
+        try:
+            os.chmod(auth_keys, 0o600)
+        except OSError:
+            pass
+
+    keygen_bin = paths["prefix"] / "bin" / "ssh-keygen"
+    if keygen_bin.is_file():
+        env = build_child_env(paths)
+        for ktype in HOST_KEY_TYPES:
+            key_path = paths["ssh_etc"] / f"ssh_host_{ktype}_key"
+            if not key_path.is_file():
+                res = subprocess.run(
+                    [str(keygen_bin), "-q", "-t", ktype, "-N", "", "-f", str(key_path)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if res.returncode != 0:
+                    raise SshError(f"ssh-keygen ({ktype}) failed: {res.stderr.strip()}")
+                os.chmod(key_path, 0o600)
+
+    if cfg["password_auth"] and not paths["authinfo"].is_file():
+        passwd_bin = paths["prefix"] / "bin" / "passwd"
+        if passwd_bin.is_file():
+            pw = _generate_random_password(16)
+            _apply_passwd(paths, pw)
+            _atomic_write_text(paths["initial_password"], pw + "\n", mode=0o600)
+
+    write_sshd_config(paths, cfg)
+    return cfg
+
+
+def write_sshd_config(paths: dict[str, Path], cfg: dict[str, Any]) -> None:
+    env = build_child_env(paths)
+    setenv_items = []
+    for k in ("HOME", "PREFIX", "TERMUX__PREFIX", "TERMUX__ROOTFS", "TERMUX_APP__DATA_DIR",
+              "PATH", "LD_LIBRARY_PATH", "TMPDIR", "LD_PRELOAD", "TERMINFO", "TERM"):
+        if k in env and env[k]:
+            setenv_items.append(f"{k}={env[k]}")
+
+    lines = [
+        "# Generated by agy-ssh. Edit via 'agy-ssh' CLI or Antigravity Settings.",
+        f"Port {cfg['port']}",
+    ]
+    if cfg["bind"] == "all":
+        lines.extend(["ListenAddress 0.0.0.0", "ListenAddress ::"])
+    else:
+        lines.extend(["ListenAddress 127.0.0.1", "ListenAddress ::1"])
+
+    for ktype in HOST_KEY_TYPES:
+        kp = paths["ssh_etc"] / f"ssh_host_{ktype}_key"
+        if kp.is_file():
+            lines.append(f"HostKey {kp}")
+
+    sftp_bin = paths["prefix"] / "libexec" / "sftp-server"
+    lines.extend([
+        f"PidFile {paths['pid_file']}",
+        f"AuthorizedKeysFile {paths['authorized_keys']}",
+        "StrictModes no",
+        f"PubkeyAuthentication {'yes' if cfg['pubkey_auth'] else 'no'}",
+        f"PasswordAuthentication {'yes' if cfg['password_auth'] else 'no'}",
+        "KbdInteractiveAuthentication no",
+        "PermitEmptyPasswords no",
+        "PrintMotd no",
+        "AllowTcpForwarding yes",
+        "GatewayPorts no",
+        "X11Forwarding no",
+        "ClientAliveInterval 60",
+        "ClientAliveCountMax 3",
+    ])
+    if sftp_bin.is_file():
+        lines.append(f"Subsystem sftp {sftp_bin}")
+    if setenv_items:
+        lines.append("SetEnv " + " ".join(setenv_items))
+    lines.append("")
+    _atomic_write_text(paths["sshd_config"], "\n".join(lines), mode=0o600)
+
+
+def _read_pid(paths: dict[str, Path]) -> int | None:
+    pid_file = paths["pid_file"]
+    if not pid_file.is_file():
+        return None
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        return pid if pid > 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_sshd_pid_alive(pid: int | None, paths: dict[str, Path]) -> bool:
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            raw_stat = proc_stat.read_text(errors="replace")
+            rparen = raw_stat.rfind(")")
+            if rparen != -1:
+                after = raw_stat[rparen + 2:].lstrip()
+                if after and after[0] == "Z":
+                    return False
+        except OSError:
+            return False
+
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    if cmdline.is_file():
+        try:
+            args = [a for a in cmdline.read_bytes().decode(errors="replace").split("\x00") if a]
+            if not args or Path(args[0]).name != "sshd":
+                return False
+            expected_cfg = str(paths["sshd_config"])
+            if expected_cfg not in args:
+                return False
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def _detect_lan_ips() -> list[str]:
+    ips: list[str] = []
+    # Try safe Linux `ip -4 addr` without throwing if restricted by Android SELinux.
+    try:
+        res = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=2)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if "inet" in parts:
+                    idx = parts.index("inet")
+                    if idx + 1 < len(parts):
+                        addr = parts[idx + 1].split("/")[0]
+                        if addr and not addr.startswith("127.") and addr not in ips:
+                            ips.append(addr)
+    except Exception:
+        pass
+    if not ips:
+        # Non-sending UDP route probe fallback.
+        for target in ("10.255.255.255", "192.168.1.1"):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect((target, 1))
+                    addr = s.getsockname()[0]
+                    if addr and not addr.startswith("127.") and addr != "0.0.0.0" and addr not in ips:
+                        ips.append(addr)
+                        break
+            except OSError:
+                pass
+    return ips
+
+
+def _read_initial_password(paths: dict[str, Path], cfg: dict[str, Any]) -> str | None:
+    if not cfg.get("password_auth", True):
+        return None
+    pw_file = paths["initial_password"]
+    if not pw_file.is_file():
+        return None
+    try:
+        pw = pw_file.read_text(encoding="utf-8").strip()
+        return pw or None
+    except OSError:
+        return None
+
+
+def _parse_authorized_keys(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    ak = paths["authorized_keys"]
+    if not ak.is_file():
+        return []
+    keys: list[dict[str, Any]] = []
+    keygen_bin = paths["prefix"] / "bin" / "ssh-keygen"
+    idx = 0
+    for raw in ak.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        idx += 1
+        parts = line.split()
+        ktype = parts[0] if parts else ""
+        comment = " ".join(parts[2:]) if len(parts) > 2 else ""
+        fp = ""
+        if keygen_bin.is_file():
+            try:
+                r = subprocess.run([str(keygen_bin), "-lf", "-"], input=line + "\n",
+                                   capture_output=True, text=True, timeout=3)
+                if r.returncode == 0:
+                    fp_parts = r.stdout.strip().split()
+                    if len(fp_parts) >= 2:
+                        fp = fp_parts[1]
+            except Exception:
+                pass
+        keys.append({
+            "index": idx,
+            "type": ktype,
+            "fingerprint": fp,
+            "comment": comment,
+            "line": line,
+        })
+    return keys
+
+
+def collect_status(paths: dict[str, Path], ensure: bool = False) -> dict[str, Any]:
+    if ensure:
+        ensure_setup(paths)
+    cfg = load_config(paths)
+    sshd_bin = paths["prefix"] / "bin" / "sshd"
+    sftp_bin = paths["prefix"] / "libexec" / "sftp-server"
+    pid = _read_pid(paths)
+    running = _is_sshd_pid_alive(pid, paths)
+    if pid and not running:
+        try:
+            paths["pid_file"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        pid = None
+
+    user = _current_username()
+    port = cfg["port"]
+    ips = _detect_lan_ips() if cfg["bind"] == "all" else []
+    connect_cmds = [f"ssh -p {port} {user}@{ip}" for ip in ips]
+    adb_cmd = f"adb forward tcp:{port} tcp:{port} && ssh -p {port} {user}@127.0.0.1"
+    keys = _parse_authorized_keys(paths)
+    init_pw = _read_initial_password(paths, cfg)
+
+    return {
+        "installed": sshd_bin.is_file(),
+        "sftp_installed": sftp_bin.is_file(),
+        "running": running,
+        "enabled": cfg["enabled"],
+        "pid": pid,
+        "port": port,
+        "bind": cfg["bind"],
+        "user": user,
+        "ips": ips,
+        "adb_command": adb_cmd,
+        "connect_commands": connect_cmds,
+        "pubkey_auth": cfg["pubkey_auth"],
+        "password_auth": cfg["password_auth"],
+        "has_password": paths["authinfo"].is_file(),
+        "initial_password": init_pw,
+        "authorized_keys_count": len(keys),
+        "home": str(paths["home"]),
+        "config_path": str(paths["sshd_config"]),
+        "log_path": str(paths["log_file"]),
+    }
+
+
+def _wait_for_port_listen(port: int, proc: subprocess.Popen[bytes], timeout_s: float = 2.5) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        for fam, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            try:
+                with socket.socket(fam, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.15)
+                    s.connect((addr, port))
+                    return True
+            except OSError:
+                pass
+        time.sleep(0.05)
+    return proc.poll() is None
+
+
+def cmd_start(paths: dict[str, Path], foreground: bool = False) -> int:
+    sshd_bin = paths["prefix"] / "bin" / "sshd"
+    if not sshd_bin.is_file():
+        raise SshError(f"OpenSSH sshd is not installed at {sshd_bin}. Run 'pkg install openssh' first.")
+    cfg = ensure_setup(paths)
+
+    old_pid = _read_pid(paths)
+    if _is_sshd_pid_alive(old_pid, paths):
+        print(f"sshd already running (pid={old_pid}, port={cfg['port']}, bind={cfg['bind']})")
+        return 0
+
+    child_env = build_child_env(paths)
+    # Validate generated config before starting.
+    chk = subprocess.run(
+        [str(sshd_bin), "-t", "-f", str(paths["sshd_config"])],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if chk.returncode != 0:
+        raise SshError(f"Invalid sshd_config: {chk.stderr.strip() or chk.stdout.strip()}")
+
+    cmd = [str(sshd_bin), "-D", "-e", "-f", str(paths["sshd_config"])]
+    if foreground:
+        os.execvpe(str(sshd_bin), cmd, child_env)
+        return 1
+
+    log_path = paths["log_file"]
+    if log_path.is_file() and log_path.stat().st_size > 1_048_576:
+        _atomic_write_text(log_path, "", mode=0o600)
+
+    with open(log_path, "ab") as logf:
+        os.chmod(log_path, 0o600)
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=logf,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    _atomic_write_text(paths["pid_file"], f"{proc.pid}\n", mode=0o600)
+    if not _wait_for_port_listen(cfg["port"], proc):
+        try:
+            paths["pid_file"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        tail = ""
+        if log_path.is_file():
+            tail = "\n".join(log_path.read_text(errors="replace").splitlines()[-10:])
+        raise SshError(f"sshd failed to start on port {cfg['port']}:\n{tail}".strip())
+
+    print(f"sshd started (pid={proc.pid}, port={cfg['port']}, bind={cfg['bind']})")
+    return 0
+
+
+def cmd_stop(paths: dict[str, Path]) -> int:
+    pid = _read_pid(paths)
+    if not _is_sshd_pid_alive(pid, paths):
+        paths["pid_file"].unlink(missing_ok=True)
+        print("sshd is not running")
+        return 0
+    assert pid is not None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        paths["pid_file"].unlink(missing_ok=True)
+        raise SshError(f"Failed to stop sshd (pid={pid}): {exc}") from exc
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not _is_sshd_pid_alive(pid, paths):
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    paths["pid_file"].unlink(missing_ok=True)
+    print(f"sshd stopped (pid={pid})")
+    return 0
+
+
+def cmd_restart(paths: dict[str, Path]) -> int:
+    cmd_stop(paths)
+    return cmd_start(paths)
+
+
+def _restart_if_running(paths: dict[str, Path]) -> None:
+    if _is_sshd_pid_alive(_read_pid(paths), paths):
+        cmd_restart(paths)
+
+
+def _validate_pubkey_line(line: str) -> str:
+    clean = line.strip()
+    if not clean or clean.startswith("#"):
+        raise SshError("Empty or comment line is not a valid SSH public key")
+    if "\n" in clean or "\r" in clean:
+        raise SshError("Public key must be a single line")
+    if not any(clean.startswith(prefix) for prefix in KEY_PREFIXES):
+        raise SshError("Unsupported or malformed SSH public key prefix")
+    parts = clean.split()
+    if len(parts) < 2:
+        raise SshError("Malformed SSH public key (missing key payload)")
+    return clean
+
+
+def _read_secret_arg(arg: str | None, use_stdin: bool) -> str:
+    if use_stdin or arg == "-":
+        data = sys.stdin.readline()
+        if not data:
+            raise SshError("Expected password on stdin")
+        return data.rstrip("\r\n")
+    if arg is not None:
+        return arg
+    if not sys.stdin.isatty():
+        data = sys.stdin.readline()
+        if not data:
+            raise SshError("Expected password on stdin")
+        return data.rstrip("\r\n")
+    pw1 = getpass.getpass("New SSH password: ")
+    pw2 = getpass.getpass("Retype SSH password: ")
+    if pw1 != pw2:
+        raise SshError("Passwords do not match")
+    return pw1
+
+
+def cmd_add_key(paths: dict[str, Path], arg: str | None, use_stdin: bool) -> int:
+    cfg = ensure_setup(paths)
+    raw = ""
+    if use_stdin or arg == "-":
+        raw = sys.stdin.read()
+    elif arg is None:
+        raise SshError("Provide a public key string, file path, or --stdin")
+    else:
+        cand_path = Path(arg)
+        if cand_path.is_file():
+            raw = cand_path.read_text(encoding="utf-8")
+        else:
+            raw = arg
+
+    new_keys: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        new_keys.append(_validate_pubkey_line(s))
+    if not new_keys:
+        raise SshError("No valid public keys found in input")
+
+    ak = paths["authorized_keys"]
+    existing_lines = [ln.strip() for ln in ak.read_text(encoding="utf-8").splitlines() if ln.strip()] if ak.is_file() else []
+    added = 0
+    for k in new_keys:
+        if k not in existing_lines:
+            existing_lines.append(k)
+            added += 1
+
+    _atomic_write_text(ak, ("\n".join(existing_lines) + "\n") if existing_lines else "", mode=0o600)
+    if not cfg["pubkey_auth"]:
+        cfg["pubkey_auth"] = True
+        save_config(paths, cfg)
+        write_sshd_config(paths, cfg)
+        _restart_if_running(paths)
+    print(f"Added {added} key(s); {len(existing_lines)} authorized key(s) total.")
+    return 0
+
+
+def cmd_remove_key(paths: dict[str, Path], selector: str) -> int:
+    ensure_setup(paths)
+    keys = _parse_authorized_keys(paths)
+    if not keys:
+        raise SshError("No authorized keys configured")
+
+    target_idx: int | None = None
+    if selector.isdigit():
+        target_idx = int(selector)
+
+    kept: list[str] = []
+    removed = 0
+    for item in keys:
+        match = (
+            (target_idx is not None and item["index"] == target_idx)
+            or (selector and (selector == item["fingerprint"] or selector in item["line"]))
+        )
+        if match:
+            removed += 1
+        else:
+            kept.append(item["line"])
+
+    if removed == 0:
+        raise SshError(f"No authorized key matched '{selector}'")
+
+    _atomic_write_text(paths["authorized_keys"], ("\n".join(kept) + "\n") if kept else "", mode=0o600)
+    print(f"Removed {removed} key(s); {len(kept)} remaining.")
+    return 0
+
+
+def print_status(st: dict[str, Any], as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(st, indent=2))
+        return 0
+    state = f"running (pid={st['pid']})" if st["running"] else "stopped"
+    print(f"SSH Host:        {state}")
+    print(f"Boot Enabled:    {'yes' if st['enabled'] else 'no'}")
+    print(f"Installed:       {'yes' if st['installed'] else 'no'}")
+    print(f"Listen:          {st['bind']} (port {st['port']})")
+    print(f"User:            {st['user']}")
+    print(f"Pubkey Auth:     {'yes' if st['pubkey_auth'] else 'no'} ({st['authorized_keys_count']} key(s))")
+    print(f"Password Auth:   {'yes' if st['password_auth'] else 'no'} (configured={'yes' if st['has_password'] else 'no'})")
+    if st.get("initial_password"):
+        print(f"Initial Pass:    {st['initial_password']}")
+    if st["ips"]:
+        print(f"LAN IP(s):       {', '.join(st['ips'])}")
+    for cmd in st["connect_commands"]:
+        print(f"LAN Connect:     {cmd}")
+    print(f"ADB Connect:     {st['adb_command']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agy-ssh", description="Antigravity OpenSSH host manager")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("status", help="Show sshd status and connection details")
+    sp.add_argument("--json", action="store_true", help="Output JSON")
+    sp.add_argument("--ensure", action="store_true", help="Ensure initial setup before reporting")
+
+    st = sub.add_parser("start", help="Start sshd")
+    st.add_argument("--foreground", action="store_true", help="Run sshd in foreground (-D -e)")
+
+    sub.add_parser("stop", help="Stop sshd")
+    sub.add_parser("restart", help="Restart sshd")
+
+    en = sub.add_parser("enable", help="Enable SSH host auto-start and start now")
+    en.add_argument("--no-start", action="store_true", help="Enable config without starting now")
+
+    sub.add_parser("disable", help="Disable SSH host auto-start and stop now")
+
+    pt = sub.add_parser("set-port", help="Set SSH listen port (1024-65535)")
+    pt.add_argument("port", type=int, help="Port number")
+
+    bd = sub.add_parser("bind", help="Set bind scope (all or local)")
+    bd.add_argument("mode", help="all | local")
+
+    pw = sub.add_parser("set-password", help="Set SSH password (clears initial_password)")
+    pw.add_argument("password", nargs="?", default=None, help="New password (or '-' / --stdin)")
+    pw.add_argument("--stdin", action="store_true", help="Read password from stdin")
+
+    sub.add_parser("disable-password", help="Disable password authentication")
+    sub.add_parser("enable-password", help="Enable password authentication")
+
+    ak = sub.add_parser("add-key", help="Add an SSH public key to authorized_keys")
+    ak.add_argument("key", nargs="?", default=None, help="Key line or path to .pub file")
+    ak.add_argument("--stdin", action="store_true", help="Read public key(s) from stdin")
+
+    rk = sub.add_parser("remove-key", help="Remove an authorized key by index or match")
+    rk.add_argument("selector", help="1-based index, fingerprint, or substring")
+
+    lk = sub.add_parser("list-keys", help="List authorized public keys")
+    lk.add_argument("--json", action="store_true", help="Output JSON")
+
+    lg = sub.add_parser("logs", help="Show sshd logs")
+    lg.add_argument("--lines", type=int, default=80, help="Number of tail lines")
+
+    sub.add_parser("setup", help="Initialize host keys, config, and initial password without starting")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    paths = get_paths()
+
+    if args.cmd == "setup":
+        ensure_setup(paths)
+        print("SSH host initialized.")
+        return 0
+    if args.cmd == "status":
+        return print_status(collect_status(paths, ensure=args.ensure), as_json=args.json)
+    if args.cmd == "start":
+        return cmd_start(paths, foreground=args.foreground)
+    if args.cmd == "stop":
+        return cmd_stop(paths)
+    if args.cmd == "restart":
+        return cmd_restart(paths)
+    if args.cmd == "enable":
+        cfg = ensure_setup(paths)
+        cfg["enabled"] = True
+        save_config(paths, cfg)
+        write_sshd_config(paths, cfg)
+        if not args.no_start:
+            return cmd_start(paths)
+        return 0
+    if args.cmd == "disable":
+        cfg = load_config(paths)
+        cfg["enabled"] = False
+        save_config(paths, cfg)
+        write_sshd_config(paths, cfg)
+        return cmd_stop(paths)
+    if args.cmd == "set-port":
+        cfg = ensure_setup(paths)
+        cfg["port"] = validate_port(args.port)
+        save_config(paths, cfg)
+        write_sshd_config(paths, cfg)
+        _restart_if_running(paths)
+        print(f"SSH port set to {cfg['port']}")
+        return 0
+    if args.cmd == "bind":
+        cfg = ensure_setup(paths)
+        cfg["bind"] = normalize_bind(args.mode)
+        save_config(paths, cfg)
+        write_sshd_config(paths, cfg)
+        _restart_if_running(paths)
+        print(f"SSH bind scope set to {cfg['bind']}")
+        return 0
+    if args.cmd == "set-password":
+        cfg = ensure_setup(paths)
+        pw = _read_secret_arg(args.password, args.stdin)
+        _apply_passwd(paths, pw)
+        paths["initial_password"].unlink(missing_ok=True)
+        cfg["password_auth"] = True
+        save_config(paths, cfg)
+        write_sshd_config(paths, cfg)
+        _restart_if_running(paths)
+        print("SSH password updated (initial password cleared).")
+        return 0
+    if args.cmd == "disable-password":
+        cfg = ensure_setup(paths)
+        cfg["password_auth"] = False
+        paths["initial_password"].unlink(missing_ok=True)
+        save_config(paths, cfg)
+        write_sshd_config(paths, cfg)
+        _restart_if_running(paths)
+        print("SSH password authentication disabled.")
+        return 0
+    if args.cmd == "enable-password":
+        cfg = ensure_setup(paths)
+        cfg["password_auth"] = True
+        save_config(paths, cfg)
+        ensure_setup(paths)
+        _restart_if_running(paths)
+        print("SSH password authentication enabled.")
+        return 0
+    if args.cmd == "add-key":
+        return cmd_add_key(paths, args.key, args.stdin)
+    if args.cmd == "remove-key":
+        return cmd_remove_key(paths, args.selector)
+    if args.cmd == "list-keys":
+        keys = _parse_authorized_keys(paths)
+        if args.json:
+            print(json.dumps(keys, indent=2))
+        elif not keys:
+            print("No authorized keys configured.")
+        else:
+            for item in keys:
+                print(f"[{item['index']}] {item['type']} {item['fingerprint']} {item['comment']}".strip())
+        return 0
+    if args.cmd == "logs":
+        lp = paths["log_file"]
+        if not lp.is_file():
+            print("(no sshd logs yet)")
+            return 0
+        lines = lp.read_text(errors="replace").splitlines()
+        for ln in lines[-max(1, args.lines):]:
+            print(ln)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SshError as exc:
+        print(f"agy-ssh: error: {exc}", file=sys.stderr)
+        sys.exit(1)

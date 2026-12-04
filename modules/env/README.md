@@ -77,7 +77,7 @@ modules/env/
 ├── cmd/
 │   └── runner.py                # Телеметрический движок выполнения команд
 ├── cli/
-│   ├── agy_system.py            # CLI-контроллер Android Gateway (notify, open, wakelock)
+│   ├── agy_system.py            # CLI-контроллер Android Gateway (notify, open, wakelock, net, ssh)
 │   └── agy_logs.py              # CLI-инспектор логов, истории команд, сбоев и sandbox-аудита (`agy-logs sandbox`)
 └── tests/
     ├── run_all.sh               # Главный скрипт синтаксической и модульной проверки
@@ -320,8 +320,8 @@ bash modules/env/tests/run_all.sh
 | `test_context.py` | `path_resolver`, `env_builder` | 10 тестов: резолв путей, subpath с ведущим слэшем, `role=core` vs `role=cli` (`netdns=cgo`), `NO_PROXY`, переменные `HOME`, `PREFIX`, `TMPDIR`, `GIT_CONFIG_NOSYSTEM`, динамический `AGY_APPLICATION_ID`, `DEV_MODE` и переопределение `app_id`. |
 | `test_diagnostics.py` | `preflight`, `port_checker`, `network_check` | 4 теста: проверка текущей ФС, дефолтный префлайт без аргументов, валидация свободных TCP loopback портов, проверка синхронизации `resolv.conf`/CA/NO_PROXY. |
 | `test_logging.py` | `log`, `flight_recorder` | 2 теста: запись структурированного JSONL потока, генерация снимка аварии со сбором метаданных платформы и диска. |
-| `test_bridge.py` | `client`, `commands` | 6 тестов: авто-fallback шлюза в оффлайн-режиме, обход `HTTP_PROXY` для loopback IPC, форматирование URL, wakelock, `network_status`, интроспекция `typing.get_type_hints()` и валидация всех методов команд. |
-| `test_cli.py` | `agy_system`, `agy_logs` | 7 тестов: вызов справки CLI, парсинг системной информации и сетевой проверки `net --check` в JSON, проверка отчетов о сбоях, чтение буфера в JSON, аудит команд и `sandbox`. |
+| `test_bridge.py` | `client`, `commands` | 7 тестов: авто-fallback шлюза в оффлайн-режиме, обход `HTTP_PROXY` для loopback IPC, форматирование URL, wakelock, `network_status`, SSH / SSH-remote RPC (`ssh_*`, `ssh_remote_*`), интроспекция `typing.get_type_hints()` и валидация методов. |
+| `test_cli.py` | `agy_system`, `agy_logs` | 8 тестов: вызов справки CLI (включая подкоманду `ssh`), парсинг системной информации, `net --check` и `ssh status` в JSON, проверка отчетов о сбоях, чтение буфера в JSON, аудит команд и `sandbox`. |
 
 ---
 

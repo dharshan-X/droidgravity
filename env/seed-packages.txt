@@ -3,3 +3,5 @@ ripgrep
 jq
 fd
 proot
+openssh
+openssh-sftp-server

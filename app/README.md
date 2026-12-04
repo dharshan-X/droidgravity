@@ -36,6 +36,7 @@ graph TD
         CPS --> OUW["OpenUrlWatcher (Перехват OAuth/URL из stdout потока)"]
         CPS --> LS["Процесс language_server (Glibc / ARM64)"]
         CSS --> AGD["Фоновый демон agy-daemon (CLI Task Engine)"]
+        CSS --> SSHM["SshHostManager & SshPrefs (OpenSSH sshd на порту 8022)"]
     end
 
     subgraph Gateway_Layer ["Системный шлюз (System Gateway)"]
@@ -129,6 +130,12 @@ graph TD
 | `exec` | `ExecHandler` | Выполнение команд в изолированной среде `agy-sandbox` (Tier 1 `LD_PRELOAD` / Tier 2 `proot` через `SandboxPrefs`) или в повышенном `rish` через Shizuku (исключая вложенную песочницу) с таймаутом и захватом потоков. |
 | `sandbox_audit` | `GatewayDispatcher` | Получение состояния строгой песочницы (`SandboxPrefs`) и последних событий из `logs/sandbox.jsonl`. |
 | `sandbox_config` | `GatewayDispatcher` | Чтение и переключение режима Strict Sandbox (`proot`) с синхронизацией `.gemini/antigravity-app/sandbox.json`. |
+| `ssh_status` | `SshHostManager` | Получение состояния нативного OpenSSH хоста (`running`, `enabled`, порт, `bind`, LAN IP, `adb_command` и `initial_password`). |
+| `ssh_config` | `SshHostManager` | Обновление конфигурации SSH хоста (`enabled`, `port` 1024–65535 кроме 45157–45161, `bind` `all`/`local`, `password_auth`, `pubkey_auth`). |
+| `ssh_control` | `SshHostManager` | Управление жизненным циклом `sshd` (`start`, `stop`, `restart`, `enable`, `disable`, `status`). |
+| `ssh_add_key` | `SshHostManager` | Валидация и добавление публичного SSH-ключа в `$HOME/.ssh/authorized_keys`. |
+| `ssh_set_password` | `SshHostManager` | Установка пользовательского пароля в `$HOME/.termux_authinfo` (с удалением одноразового `initial_password`). |
+| `ssh_remote_hosts` / `ssh_remote_probe` / `ssh_remote_ls` / `ssh_remote_sync` / `ssh_remote_push` / `ssh_remote_forget` | `SshHostManager` | Исходящий SSH-клиент (`agy-ssh-remote`): чтение `~/.ssh/config` и `recent`, проверка доступа, обзор удалённых каталогов и pull/push синхронизация в `$HOME/ssh-workspaces/`. |
 | `cdp_info` | `AgentBrowserManager` | Получение статуса CDP-прокси, активного порта и списка изолированных вкладок браузера агента. |
 | `cdp_tab` | `AgentBrowserManager` | Управление вкладками браузера агента (`list`, `new`, `close`, `activate`, `show`, `hide`, `navigate`, `dialog`). |
 | `/gateway/status` | `SystemGatewayServer` | Проверка состояния шлюза (health check). |
@@ -143,6 +150,7 @@ graph TD
 
 - **Защита от сторонних фреймов:** Чувствительные операции (`onUiReady`, `onUiError`, `saveBlob`, `readClipboard`, `writeClipboard`) требуют передачи криптографического токена `blobBridgeToken`, известного только доверенному верхнеуровневому документу. Сравнение токенов производится через `MessageDigest.isEqual` во избежание timing-атак.
 - **Управление песочницей (`SandboxPrefs`):** `AndroidBridge` экспортирует `isStrictSandbox`, `setStrictSandbox` и `getSandboxStatus` для переключателя `"Strict Sandbox (proot)"` в настройках Web UI и синхронизации состояния между WebView и native-утилитой `agy-sandbox`.
+- **Управление SSH-хостом (`SshPrefs` / `SshHostManager`):** `AndroidBridge` экспортирует `isSshHostEnabled`, `setSshHostEnabled(token, enabled)` и токен-защищённый `getSshHostStatus(token)` (скрывающий секрет `initial_password` при несовпадении `blobBridgeToken`), а также неблокирующий `sshRemoteCall(token, callId, requestJson)` для выбора удалённого SSH-хоста и синхронизации проекта обратно через `UiBridge.evaluateJs`; `EnvInstallScheduler` запускает `SshHostManager` после фонового авто-доустановления `openssh` и `openssh-sftp-server` в `SeedPackageInstaller`.
 - **Изоляция:** Из интерфейса `AndroidBridge` исключен доступ к выполнению шелла, отправке произвольных нотификаций и прямому доступу к Shizuku. Все привилегированные операции вынесены в локальный шлюз `SystemGatewayServer`.
 
 ### 2.5. Темы, вариант Halloween и динамические иконки (`com.agy.theme`)

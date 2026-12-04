@@ -106,4 +106,26 @@ public final class UiBridge {
         }
         return out.toString();
     }
+
+    public boolean isSshHostEnabled(android.content.Context context) {
+        return com.agy.ssh.SshPrefs.isEnabled(context);
+    }
+
+    public String setSshHostEnabled(android.content.Context context, boolean enabled) {
+        return com.agy.ssh.SshHostManager.getInstance(context).setEnabled(enabled).toString();
+    }
+
+    public String getSshHostStatusJson(android.content.Context context, boolean includeSecret) {
+        return com.agy.ssh.SshHostManager.getInstance(context).getStatusJson(includeSecret).toString();
+    }
+
+    public void evaluateJs(final String script) {
+        if (script == null) {
+            return;
+        }
+        final MainActivity host = this.activityRef != null ? this.activityRef.get() : MainActivity.activeActivity;
+        if (host != null) {
+            host.evaluateJs(script);
+        }
+    }
 }

@@ -347,6 +347,76 @@ class TestAndroidSandbox(unittest.TestCase):
         self.assertIn("HTTP_PROXY=http://127.0.0.1:7890", res.stdout)
         self.assertIn("NO_PROXY=127.0.0.1,localhost,::1", res.stdout)
 
+    def test_10_termux_ssh_paths_and_secret_protection(self):
+        # 1. Non-sandboxed Termux translation & passwd overrides under libagy_sandbox.so
+        sshd_dir = os.path.join(self.fake_prefix, "libexec")
+        os.makedirs(sshd_dir, exist_ok=True)
+        marker_libexec = os.path.join(sshd_dir, "sshd-session")
+        with open(marker_libexec, "w", encoding="utf-8") as f:
+            f.write("#!/system/bin/sh\nexit 0\n")
+        os.chmod(marker_libexec, 0o755)
+
+        authinfo = os.path.join(self.fake_home, ".termux_authinfo")
+        ssh_etc = os.path.join(self.fake_home, "etc", "ssh")
+        os.makedirs(ssh_etc, exist_ok=True)
+        host_key = os.path.join(ssh_etc, "ssh_host_ed25519_key")
+        with open(authinfo, "w", encoding="utf-8") as f:
+            f.write("SECRET_AUTHINFO")
+        with open(host_key, "w", encoding="utf-8") as f:
+            f.write("SECRET_HOST_KEY")
+
+        preload_env = self._base_env()
+        preload_env["LD_PRELOAD"] = os.path.join(self.fake_prefix, "lib", "libagy_sandbox.so")
+        py_translate = (
+            "import ctypes, os\n"
+            "assert os.stat('/data/data/com.termux/files/usr/libexec/sshd-session').st_size > 0\n"
+            "assert os.access('/data/data/com.termux/files/usr/libexec/sshd-session', os.X_OK)\n"
+            "assert open('/data/data/com.termux/files/home/.termux_authinfo').read() == 'SECRET_AUTHINFO'\n"
+            "os.chdir('/data/data/com.termux/files/home')\n"
+            f"assert os.path.realpath(os.getcwd()) == os.path.realpath({self.fake_home!r}), os.getcwd()\n"
+            "class Passwd(ctypes.Structure):\n"
+            "    _fields_ = [('pw_name', ctypes.c_char_p), ('pw_passwd', ctypes.c_char_p),\n"
+            "                ('pw_uid', ctypes.c_uint32), ('pw_gid', ctypes.c_uint32),\n"
+            "                ('pw_gecos', ctypes.c_char_p), ('pw_dir', ctypes.c_char_p),\n"
+            "                ('pw_shell', ctypes.c_char_p)]\n"
+            "libc = ctypes.CDLL(None)\n"
+            "libc.getpwuid.restype = ctypes.POINTER(Passwd)\n"
+            "pw = libc.getpwuid(os.getuid()).contents\n"
+            f"assert pw.pw_dir.decode() == {self.fake_home!r}, pw.pw_dir\n"
+            "print('TERMUX_TRANSLATE_OK')\n"
+        )
+        res_tr = subprocess.run(
+            [sys.executable, "-c", py_translate],
+            cwd=self.workspace,
+            env=preload_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_tr.returncode, 0, msg=f"stdout={res_tr.stdout} stderr={res_tr.stderr}")
+        self.assertIn("TERMUX_TRANSLATE_OK", res_tr.stdout)
+
+        # 2. Sandboxed process must be blocked from .termux_authinfo and etc/ssh/ (including Termux paths)
+        py_block = (
+            "import sys\n"
+            "targets = [\n"
+            f"    {authinfo!r},\n"
+            f"    {host_key!r},\n"
+            "    '/data/data/com.termux/files/home/.termux_authinfo',\n"
+            "]\n"
+            "for p in targets:\n"
+            "    try:\n"
+            "        open(p, 'r').read()\n"
+            "        print('LEAKED:' + p)\n"
+            "        sys.exit(5)\n"
+            "    except PermissionError:\n"
+            "        print('SSH_SECRET_BLOCKED:' + p)\n"
+        )
+        res_blk = self._run_sandboxed([sys.executable, "-c", py_block])
+        self.assertEqual(res_blk.returncode, 0, msg=f"stdout={res_blk.stdout} stderr={res_blk.stderr}")
+        self.assertIn("SSH_SECRET_BLOCKED:" + authinfo, res_blk.stdout)
+        self.assertIn("SSH_SECRET_BLOCKED:" + host_key, res_blk.stdout)
+        self.assertIn("SSH_SECRET_BLOCKED:/data/data/com.termux/files/home/.termux_authinfo", res_blk.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,9 +75,10 @@ def run_network_check(
     timeout_sec: float = 3.0,
     live_dns: bool = False,
 ) -> Dict[str, Any]:
+    explicit_root = app_root is not None
     if app_root is None:
         app_root = os.environ.get("HOME", "/data/user/0/com.agy/files")
-    prefix = os.environ.get("PREFIX", os.path.join(app_root, "usr"))
+    prefix = os.path.join(app_root, "usr") if explicit_root else os.environ.get("PREFIX", os.path.join(app_root, "usr"))
     runtime = os.path.join(app_root, "runtime")
 
     resolv_files = [

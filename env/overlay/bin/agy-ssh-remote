@@ -1,0 +1,765 @@
+#!/usr/bin/env python3
+"""
+agy-ssh-remote - Outbound SSH host discovery, remote folder browser, and workspace sync CLI.
+
+Provides JSON commands backed by OpenSSH (`ssh`, `sshpass`, `ssh-keygen`) and
+`libagy_sandbox.so` so Android Antigravity can connect to remote SSH hosts
+(`~/.ssh/config` or `[user@]host[:port]`), browse remote directories, and
+pull/push projects into `$HOME/ssh-workspaces/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@\[\]-]{1,255}$")
+DEFAULT_EXCLUDES = ("node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache")
+
+
+class RemoteSshError(RuntimeError):
+    """Structured error surfaced cleanly to CLI and JSON callers."""
+
+    def __init__(self, message: str, code: str = "SSH_ERROR", needs_password: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.needs_password = needs_password
+
+
+def get_paths() -> dict[str, Path]:
+    env_prefix = os.environ.get("PREFIX", "").strip()
+    prefix = Path(env_prefix) if env_prefix.startswith("/") else Path(__file__).resolve().parent.parent
+    env_home = (os.environ.get("AGY_SSH_HOME") or os.environ.get("HOME") or "").strip()
+    home = Path(env_home) if env_home.startswith("/") else prefix.parent
+    ssh_etc = home / "etc" / "ssh"
+    user_ssh = home / ".ssh"
+    sandbox_override = os.environ.get("AGY_SANDBOX_LIB", "").strip()
+    sandbox_so = Path(sandbox_override) if sandbox_override.startswith("/") else (prefix / "lib" / "libagy_sandbox.so")
+    if not sandbox_so.is_file():
+        cand = Path(__file__).resolve().parent.parent / "lib" / "libagy_sandbox.so"
+        if cand.is_file():
+            sandbox_so = cand
+    return {
+        "prefix": prefix,
+        "home": home,
+        "ssh_etc": ssh_etc,
+        "user_ssh": user_ssh,
+        "ssh_config": user_ssh / "config",
+        "known_hosts": user_ssh / "known_hosts",
+        "remote_state": ssh_etc / "remote_state.json",
+        "workspaces_dir": home / "ssh-workspaces",
+        "sandbox_so": sandbox_so,
+    }
+
+
+def build_child_env(paths: dict[str, Path], password: str | None = None) -> dict[str, str]:
+    prefix = str(paths["prefix"])
+    home = str(paths["home"])
+    env = os.environ.copy()
+    env["HOME"] = home
+    env["PREFIX"] = prefix
+    env["TERMUX__PREFIX"] = prefix
+    env["TERMUX__ROOTFS"] = "/"
+    env["TERMUX_APP__DATA_DIR"] = home
+    env["TMPDIR"] = f"{prefix}/tmp"
+    env["PATH"] = f"{prefix}/bin:/system/bin"
+    env["LD_LIBRARY_PATH"] = f"{prefix}/lib"
+
+    preload: list[str] = []
+    if paths["sandbox_so"].is_file():
+        preload.append(str(paths["sandbox_so"]))
+    termux_exec = paths["prefix"] / "lib" / "libtermux-exec.so"
+    if termux_exec.is_file():
+        preload.append(str(termux_exec))
+    if preload:
+        env["LD_PRELOAD"] = ":".join(preload)
+    else:
+        env.pop("LD_PRELOAD", None)
+
+    if password is not None:
+        env["SSHPASS"] = password
+    else:
+        env.pop("SSHPASS", None)
+    return env
+
+
+def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def load_state(paths: dict[str, Path]) -> dict[str, Any]:
+    state: dict[str, Any] = {"recent": [], "workspaces": []}
+    sf = paths["remote_state"]
+    if sf.is_file():
+        try:
+            raw = json.loads(sf.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if isinstance(raw.get("recent"), list):
+                    state["recent"] = [r for r in raw["recent"] if isinstance(r, dict) and r.get("host")]
+                if isinstance(raw.get("workspaces"), list):
+                    state["workspaces"] = [
+                        w for w in raw["workspaces"]
+                        if isinstance(w, dict) and w.get("localPath") and w.get("host") and w.get("remotePath")
+                    ]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return state
+
+
+def save_state(paths: dict[str, Path], state: dict[str, Any]) -> None:
+    paths["ssh_etc"].mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(paths["ssh_etc"], 0o700)
+    except OSError:
+        pass
+    _atomic_write_json(paths["remote_state"], state, mode=0o600)
+
+
+def validate_host_spec(host: str) -> str:
+    clean = (host or "").strip()
+    if not clean or not HOST_TOKEN_RE.match(clean) or clean.startswith("-"):
+        raise RemoteSshError(f"Invalid SSH host specification: '{host}'", code="INVALID_HOST")
+    return clean
+
+
+def split_host_port(host_spec: str) -> tuple[str, int | None]:
+    """Split '[user@]host[:port]' or '[user@][ipv6]:port' cleanly for ssh -p."""
+    clean = validate_host_spec(host_spec)
+    user_part = ""
+    rest = clean
+    if "@" in clean:
+        idx = clean.rfind("@")
+        user_part = clean[: idx + 1]
+        rest = clean[idx + 1 :]
+    if rest.startswith("["):
+        end_br = rest.find("]")
+        if end_br != -1:
+            addr = rest[1:end_br]
+            after = rest[end_br + 1 :]
+            if after.startswith(":") and after[1:].isdigit():
+                port = int(after[1:])
+                return f"{user_part}{addr}", port
+            return f"{user_part}{addr}", None
+    if rest.count(":") == 1:
+        addr, port_s = rest.split(":", 1)
+        if port_s.isdigit():
+            port = int(port_s)
+            if 1 <= port <= 65535:
+                return f"{user_part}{addr}", port
+    return clean, None
+
+
+def parse_ssh_config_hosts(config_path: Path) -> list[str]:
+    if not config_path.is_file():
+        return []
+    hosts: list[str] = []
+    seen: set[str] = set()
+    try:
+        for raw_line in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "host":
+                for tok in parts[1].replace(",", " ").split():
+                    if not tok or "*" in tok or "?" in tok or tok.startswith("!"):
+                        continue
+                    if tok not in seen:
+                        seen.add(tok)
+                        hosts.append(tok)
+    except OSError:
+        pass
+    return hosts
+
+
+def ensure_client_public_key(paths: dict[str, Path]) -> str:
+    paths["user_ssh"].mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(paths["user_ssh"], 0o700)
+    except OSError:
+        pass
+
+    for name in ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"):
+        pub = paths["user_ssh"] / name
+        if pub.is_file():
+            try:
+                return pub.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+
+    keygen_bin = paths["prefix"] / "bin" / "ssh-keygen"
+    priv = paths["user_ssh"] / "id_ed25519"
+    if keygen_bin.is_file() and not priv.exists():
+        res = subprocess.run(
+            [str(keygen_bin), "-q", "-t", "ed25519", "-N", "", "-f", str(priv)],
+            env=build_child_env(paths),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if res.returncode == 0:
+            try:
+                os.chmod(priv, 0o600)
+            except OSError:
+                pass
+            pub = paths["user_ssh"] / "id_ed25519.pub"
+            if pub.is_file():
+                return pub.read_text(encoding="utf-8", errors="replace").strip()
+    return ""
+
+
+def _build_ssh_argv(
+    paths: dict[str, Path],
+    host_spec: str,
+    config_file: str | None = None,
+    password: str | None = None,
+    timeout_s: int = 8,
+) -> list[str]:
+    ssh_bin = paths["prefix"] / "bin" / "ssh"
+    if not ssh_bin.is_file():
+        raise RemoteSshError(f"OpenSSH client not found at {ssh_bin}", code="SSH_NOT_INSTALLED")
+
+    target, port = split_host_port(host_spec)
+    paths["user_ssh"].mkdir(parents=True, exist_ok=True)
+    known_hosts = paths["known_hosts"]
+
+    ssh_args = [
+        str(ssh_bin),
+        "-o", f"ConnectTimeout={timeout_s}",
+        "-o", "ServerAliveInterval=15",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "NumberOfPasswordPrompts=1",
+    ]
+    if config_file:
+        ssh_args.extend(["-F", config_file])
+    elif paths["ssh_config"].is_file():
+        ssh_args.extend(["-F", str(paths["ssh_config"])])
+
+    if port is not None:
+        ssh_args.extend(["-p", str(port)])
+
+    if password is not None:
+        sshpass_bin = paths["prefix"] / "bin" / "sshpass"
+        if not sshpass_bin.is_file():
+            raise RemoteSshError(
+                "Password authentication requested but sshpass is not installed; install sshpass or add your SSH key.",
+                code="SSHPASS_MISSING",
+            )
+        return [str(sshpass_bin), "-e", *ssh_args, "-o", "BatchMode=no", target]
+
+    ssh_args.extend(["-o", "BatchMode=yes", target])
+    return ssh_args
+
+
+def _clean_ssh_stderr(stderr: str) -> str:
+    raw_lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    filtered = [
+        ln for ln in raw_lines
+        if "hostfile_replace_entries:" not in ln and "update_known_hosts:" not in ln
+    ]
+    lines = filtered or raw_lines
+    return "\n".join(lines).strip()
+
+
+def _classify_ssh_failure(stderr: str, rc: int, has_password: bool) -> RemoteSshError:
+    msg = _clean_ssh_stderr(stderr) or f"SSH connection failed (exit {rc})"
+    low = msg.lower()
+    # OpenSSH uses exit code 255 for transport/authentication errors; sshpass uses 5 (wrong pw) / 6 (host key).
+    if "remote host identification has changed" in low or "host key verification failed" in low or (has_password and rc == 6):
+        return RemoteSshError(msg, code="HOST_KEY_MISMATCH", needs_password=False)
+    if "can't open user config file" in low or "bad owner or permissions" in low:
+        return RemoteSshError(msg, code="SSH_CONFIG_ERROR", needs_password=False)
+    unreachable_markers = (
+        "timed out",
+        "could not resolve",
+        "connection refused",
+        "no route",
+        "network is unreachable",
+        "connection reset",
+        "broken pipe",
+        "kex_exchange_identification",
+    )
+    if any(m in low for m in unreachable_markers):
+        return RemoteSshError(msg, code="UNREACHABLE", needs_password=False)
+
+    auth_markers = (
+        "permission denied (",
+        "authentication failed",
+        "too many authentication failures",
+        "keyboard-interactive",
+        "publickey",
+    )
+    is_ssh_transport_err = rc == 255 or (has_password and rc == 5)
+    if is_ssh_transport_err and (any(m in low for m in auth_markers) or (has_password and rc == 5)):
+        return RemoteSshError(
+            "Authentication failed. Enter the remote SSH password or install this device's public key.",
+            code="AUTH_REQUIRED",
+            needs_password=True,
+        )
+    return RemoteSshError(msg, code="SSH_ERROR", needs_password=False)
+
+
+def _record_recent(paths: dict[str, Path], host_spec: str, config_file: str | None, last_path: str | None = None) -> None:
+    state = load_state(paths)
+    now = int(time.time())
+    cfg_val = config_file if config_file else None
+    filtered = [
+        r for r in state["recent"]
+        if not (r.get("host") == host_spec and (r.get("configFile") or None) == cfg_val)
+    ]
+    entry: dict[str, Any] = {"host": host_spec, "configFile": cfg_val, "lastTs": now}
+    if last_path:
+        entry["lastPath"] = last_path
+    state["recent"] = [entry, *filtered[:19]]
+    save_state(paths, state)
+
+
+def _slugify(value: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", (value or "").strip()).strip("._-")
+    return (s or "ssh")[:48]
+
+
+def _workspace_local_path(paths: dict[str, Path], host_spec: str, remote_path: str) -> Path:
+    host_slug = _slugify(host_spec)
+    leaf = posixpath.basename(remote_path.rstrip("/")) or "root"
+    folder_slug = _slugify(leaf)
+    base = paths["workspaces_dir"] / f"{host_slug}__{folder_slug}"
+    state = load_state(paths)
+    for ws in state["workspaces"]:
+        if ws.get("host") == host_spec and ws.get("remotePath") == remote_path and ws.get("localPath"):
+            return Path(ws["localPath"])
+    if not base.exists():
+        return base
+    for n in range(2, 100):
+        cand = paths["workspaces_dir"] / f"{host_slug}__{folder_slug}_{n}"
+        if not cand.exists():
+            return cand
+    return base
+
+
+def _read_password_stdin(use_stdin: bool) -> str | None:
+    if not use_stdin:
+        return os.environ.get("AGY_SSH_REMOTE_PASS")
+    data = sys.stdin.readline()
+    if not data:
+        return None
+    return data.rstrip("\r\n")
+
+
+def cmd_list_hosts(paths: dict[str, Path], config_file: str | None) -> dict[str, Any]:
+    cfg_path = Path(config_file) if config_file else paths["ssh_config"]
+    state = load_state(paths)
+    recent_hosts: list[str] = []
+    recent_cfg_files: dict[str, str | None] = {}
+    for r in state["recent"]:
+        h = r["host"]
+        if h not in recent_hosts:
+            recent_hosts.append(h)
+            recent_cfg_files[h] = r.get("configFile")
+    return {
+        "ok": True,
+        "recent": [{"host": r["host"], "configFile": r.get("configFile")} for r in state["recent"]],
+        "recentHosts": recent_hosts,
+        "recentConfigFiles": recent_cfg_files,
+        "configHosts": parse_ssh_config_hosts(cfg_path),
+        "configFile": str(cfg_path) if cfg_path.is_file() else None,
+        "workspaces": state["workspaces"],
+        "clientPublicKey": ensure_client_public_key(paths),
+    }
+
+
+def _wrap_posix_sh(script: str) -> str:
+    # Run remote commands through POSIX sh so zsh NOMATCH globs or non-POSIX login shells (fish/zsh) never break.
+    return f"sh -c {shlex.quote(script)}"
+
+
+def cmd_probe(paths: dict[str, Path], host_spec: str, config_file: str | None, password: str | None) -> dict[str, Any]:
+    ssh_argv = _build_ssh_argv(paths, host_spec, config_file=config_file, password=password)
+    remote_cmd = _wrap_posix_sh(
+        'printf "%s\\n%s\\n" "$HOME" "$(uname -n 2>/dev/null || hostname 2>/dev/null || echo remote)"'
+    )
+    res = subprocess.run(
+        [*ssh_argv, remote_cmd],
+        env=build_child_env(paths, password=password),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if res.returncode != 0:
+        raise _classify_ssh_failure(res.stderr, res.returncode, password is not None)
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    remote_home = lines[0] if lines else "/"
+    remote_host = lines[1] if len(lines) > 1 else split_host_port(host_spec)[0]
+    _record_recent(paths, host_spec, config_file)
+    return {
+        "ok": True,
+        "host": host_spec,
+        "configFile": config_file,
+        "home": remote_home,
+        "remoteHostname": remote_host,
+    }
+
+
+def _shell_path_expr(remote_path: str | None) -> str:
+    if not remote_path or remote_path.strip() == "~":
+        return '"$HOME"'
+    clean = remote_path.strip()
+    if clean.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(clean[2:])
+    return shlex.quote(clean)
+
+
+def cmd_ls(
+    paths: dict[str, Path],
+    host_spec: str,
+    remote_path: str | None,
+    config_file: str | None,
+    password: str | None,
+) -> dict[str, Any]:
+    ssh_argv = _build_ssh_argv(paths, host_spec, config_file=config_file, password=password)
+    target_expr = _shell_path_expr(remote_path)
+    remote_script = _wrap_posix_sh(
+        f"TARGET={target_expr}; "
+        'REAL=$(cd "$TARGET" 2>/dev/null && pwd -P) || { echo "NO_SUCH_DIR" >&2; exit 44; }; '
+        'printf "PWD\\t%s\\n" "$REAL"; '
+        'command -v zsh >/dev/null 2>&1 && [ -n "${ZSH_VERSION:-}" ] && eval "setopt NONOMATCH" 2>/dev/null || true; '
+        'for e in "$REAL"/* "$REAL"/.[!.]* "$REAL"/..?*; do '
+        '  [ -e "$e" ] || [ -L "$e" ] || continue; '
+        '  b=${e##*/}; '
+        '  if [ -d "$e" ]; then printf "D\\t%s\\n" "$b"; else printf "F\\t%s\\n" "$b"; fi; '
+        "done"
+    )
+    res = subprocess.run(
+        [*ssh_argv, remote_script],
+        env=build_child_env(paths, password=password),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    if res.returncode == 44 or "NO_SUCH_DIR" in (res.stderr or ""):
+        raise RemoteSshError(f"Remote directory not accessible: {remote_path or '$HOME'}", code="PATH_NOT_FOUND")
+    if res.returncode != 0:
+        raise _classify_ssh_failure(res.stderr, res.returncode, password is not None)
+
+    resolved_pwd = remote_path or "/"
+    dirs: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
+    for line in res.stdout.splitlines():
+        if line.startswith("PWD\t"):
+            resolved_pwd = line[4:].strip() or "/"
+        elif line.startswith("D\t"):
+            name = line[2:]
+            if name and name not in (".", ".."):
+                dirs.append({"name": name, "isDir": True, "path": posixpath.join(resolved_pwd, name)})
+        elif line.startswith("F\t"):
+            name = line[2:]
+            if name:
+                files.append({"name": name, "isDir": False, "path": posixpath.join(resolved_pwd, name)})
+
+    dirs.sort(key=lambda x: (x["name"].startswith("."), x["name"].lower()))
+    files.sort(key=lambda x: (x["name"].startswith("."), x["name"].lower()))
+    parent = posixpath.dirname(resolved_pwd.rstrip("/")) or "/"
+    return {
+        "ok": True,
+        "host": host_spec,
+        "path": resolved_pwd,
+        "parent": parent if resolved_pwd != "/" else None,
+        "entries": (dirs + files)[:400],
+        "dirCount": len(dirs),
+        "fileCount": len(files),
+    }
+
+
+def _safe_extract_tar_bytes(raw_bytes: bytes, dest_dir: Path) -> int:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_real = os.path.realpath(dest_dir)
+    count = 0
+    with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name.replace("\\", "/")
+            if raw_name in (".", "./", ""):
+                continue
+            rel = raw_name[2:] if raw_name.startswith("./") else raw_name
+            if not rel or rel.startswith("/") or ".." in rel.split("/") or ".." in posixpath.normpath(rel).split("/"):
+                raise RemoteSshError(f"Blocked unsafe archive path traversal: {member.name}", code="UNSAFE_ARCHIVE")
+            target_path = os.path.realpath(os.path.join(dest_real, rel))
+            if target_path != dest_real and not target_path.startswith(dest_real + os.sep):
+                raise RemoteSshError(f"Blocked unsafe archive path traversal: {member.name}", code="UNSAFE_ARCHIVE")
+            if member.issym() or member.islnk():
+                # Keep relative internal symlinks; rewrite/skip escaping symlinks cleanly.
+                link_target = member.linkname
+                if os.path.isabs(link_target):
+                    continue
+                resolved_link = os.path.realpath(os.path.join(os.path.dirname(target_path), link_target))
+                if resolved_link != dest_real and not resolved_link.startswith(dest_real + os.sep):
+                    continue
+            if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+                continue
+            member.name = rel
+            if member.isdir():
+                os.makedirs(target_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                tf.extract(member, path=dest_real, set_attrs=False)
+                count += 1
+    return count
+
+
+def cmd_sync_pull(
+    paths: dict[str, Path],
+    host_spec: str,
+    remote_path: str,
+    local_path_arg: str | None,
+    config_file: str | None,
+    password: str | None,
+) -> dict[str, Any]:
+    if not remote_path or not remote_path.strip():
+        raise RemoteSshError("remote-path is required", code="INVALID_PATH")
+    clean_remote = remote_path.strip()
+    local_path = Path(local_path_arg) if local_path_arg else _workspace_local_path(paths, host_spec, clean_remote)
+
+    ssh_argv = _build_ssh_argv(paths, host_spec, config_file=config_file, password=password, timeout_s=15)
+    excludes = " ".join(f"--exclude={shlex.quote(ex)}" for ex in DEFAULT_EXCLUDES)
+    qremote = _shell_path_expr(clean_remote)
+    remote_cmd = _wrap_posix_sh(
+        f"REAL=$(cd {qremote} 2>/dev/null && pwd -P) || exit 44; "
+        f'tar -cf - {excludes} -C "$REAL" . | gzip -c'
+    )
+    res = subprocess.run(
+        [*ssh_argv, remote_cmd],
+        env=build_child_env(paths, password=password),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=180,
+    )
+    if res.returncode == 44:
+        raise RemoteSshError(f"Remote directory not found: {clean_remote}", code="PATH_NOT_FOUND")
+    if res.returncode != 0:
+        err = res.stderr.decode(errors="replace")
+        raise _classify_ssh_failure(err, res.returncode, password is not None)
+    if not res.stdout:
+        raise RemoteSshError("Remote archive stream was empty", code="EMPTY_ARCHIVE")
+
+    paths["workspaces_dir"].mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".sync_", dir=str(paths["workspaces_dir"])) as stage_tmp:
+        stage_dir = Path(stage_tmp) / "work"
+        file_count = _safe_extract_tar_bytes(res.stdout, stage_dir)
+        # Preserve existing non-empty local workspace if re-pulling in place; copy updated tree atomically per file.
+        if local_path.exists():
+            shutil.copytree(stage_dir, local_path, dirs_exist_ok=True, symlinks=True)
+        else:
+            os.replace(stage_dir, local_path)
+
+    state = load_state(paths)
+    now = int(time.time())
+    cfg_val = config_file if config_file else None
+    ws_entry = {
+        "localPath": str(local_path),
+        "host": host_spec,
+        "configFile": cfg_val,
+        "remotePath": clean_remote,
+        "lastSync": now,
+        "fileCount": file_count,
+    }
+    state["workspaces"] = [
+        ws_entry,
+        *[w for w in state["workspaces"] if w.get("localPath") != str(local_path)],
+    ][:40]
+    save_state(paths, state)
+    _record_recent(paths, host_spec, config_file, last_path=clean_remote)
+
+    return {
+        "ok": True,
+        "host": host_spec,
+        "remotePath": clean_remote,
+        "localPath": str(local_path),
+        "fileCount": file_count,
+        "lastSync": now,
+    }
+
+
+def cmd_sync_push(
+    paths: dict[str, Path],
+    local_path_arg: str,
+    host_override: str | None,
+    remote_override: str | None,
+    config_file: str | None,
+    password: str | None,
+) -> dict[str, Any]:
+    local_path = Path(local_path_arg).resolve()
+    if not local_path.is_dir():
+        raise RemoteSshError(f"Local workspace directory does not exist: {local_path}", code="PATH_NOT_FOUND")
+
+    state = load_state(paths)
+    matched = next((w for w in state["workspaces"] if Path(w["localPath"]).resolve() == local_path), None)
+    host_spec = host_override or (matched["host"] if matched else "")
+    remote_path = remote_override or (matched["remotePath"] if matched else "")
+    cfg_file = config_file if config_file is not None else (matched.get("configFile") if matched else None)
+    if not host_spec or not remote_path:
+        raise RemoteSshError(
+            "Workspace has no recorded SSH remote mapping; pass --host and --remote-path",
+            code="NO_MAPPING",
+        )
+
+    buf = io.BytesIO()
+    pushed = 0
+    exclude_set = set(DEFAULT_EXCLUDES)
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for root, dirs, files in os.walk(local_path):
+            dirs[:] = [d for d in dirs if d not in exclude_set]
+            rel_root = os.path.relpath(root, local_path)
+            for fn in files:
+                if fn.endswith(".tmp") or fn == ".DS_Store":
+                    continue
+                full = os.path.join(root, fn)
+                arcname = fn if rel_root == "." else os.path.join(rel_root, fn)
+                tf.add(full, arcname=arcname, recursive=False)
+                pushed += 1
+
+    ssh_argv = _build_ssh_argv(paths, host_spec, config_file=cfg_file, password=password, timeout_s=15)
+    qremote = _shell_path_expr(remote_path)
+    res = subprocess.run(
+        [*ssh_argv, _wrap_posix_sh(f"mkdir -p {qremote} && gzip -dc | tar -xf - -C {qremote}")],
+        env=build_child_env(paths, password=password),
+        input=buf.getvalue(),
+        capture_output=True,
+        timeout=180,
+    )
+    if res.returncode != 0:
+        raise _classify_ssh_failure(res.stderr.decode(errors="replace"), res.returncode, password is not None)
+
+    now = int(time.time())
+    if matched:
+        matched["lastSync"] = now
+        save_state(paths, state)
+
+    return {
+        "ok": True,
+        "host": host_spec,
+        "remotePath": remote_path,
+        "localPath": str(local_path),
+        "fileCount": pushed,
+        "lastSync": now,
+    }
+
+
+def cmd_forget(paths: dict[str, Path], host_spec: str, config_file: str | None) -> dict[str, Any]:
+    state = load_state(paths)
+    cfg_val = config_file if config_file else None
+    before = len(state["recent"])
+    state["recent"] = [
+        r for r in state["recent"]
+        if not (r.get("host") == host_spec and (r.get("configFile") or None) == cfg_val)
+    ]
+    save_state(paths, state)
+    return {"ok": True, "removed": before - len(state["recent"])}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agy-ssh-remote", description="Antigravity outbound SSH host browser & sync")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    lh = sub.add_parser("list-hosts", help="List recent hosts, ~/.ssh/config hosts, and synced workspaces")
+    lh.add_argument("--config", default=None)
+    lh.add_argument("--json", action="store_true")
+
+    pr = sub.add_parser("probe", help="Verify SSH connectivity to a host")
+    pr.add_argument("host")
+    pr.add_argument("--config", default=None)
+    pr.add_argument("--password-stdin", action="store_true")
+    pr.add_argument("--json", action="store_true")
+
+    ls_p = sub.add_parser("ls", help="List directory entries on remote SSH host")
+    ls_p.add_argument("host")
+    ls_p.add_argument("--path", default=None)
+    ls_p.add_argument("--config", default=None)
+    ls_p.add_argument("--password-stdin", action="store_true")
+    ls_p.add_argument("--json", action="store_true")
+
+    pull = sub.add_parser("sync-pull", help="Pull remote SSH directory into local workspace")
+    pull.add_argument("host")
+    pull.add_argument("--remote-path", required=True)
+    pull.add_argument("--local-path", default=None)
+    pull.add_argument("--config", default=None)
+    pull.add_argument("--password-stdin", action="store_true")
+    pull.add_argument("--json", action="store_true")
+
+    push = sub.add_parser("sync-push", help="Push local workspace changes back to remote SSH host")
+    push.add_argument("local_path")
+    push.add_argument("--host", default=None)
+    push.add_argument("--remote-path", default=None)
+    push.add_argument("--config", default=None)
+    push.add_argument("--password-stdin", action="store_true")
+    push.add_argument("--json", action="store_true")
+
+    fg = sub.add_parser("forget", help="Remove a host from recent SSH hosts")
+    fg.add_argument("host")
+    fg.add_argument("--config", default=None)
+    fg.add_argument("--json", action="store_true")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    paths = get_paths()
+
+    if args.cmd == "list-hosts":
+        out = cmd_list_hosts(paths, args.config)
+    elif args.cmd == "probe":
+        pw = _read_password_stdin(args.password_stdin)
+        out = cmd_probe(paths, args.host, args.config, pw)
+    elif args.cmd == "ls":
+        pw = _read_password_stdin(args.password_stdin)
+        out = cmd_ls(paths, args.host, args.path, args.config, pw)
+    elif args.cmd == "sync-pull":
+        pw = _read_password_stdin(args.password_stdin)
+        out = cmd_sync_pull(paths, args.host, args.remote_path, args.local_path, args.config, pw)
+    elif args.cmd == "sync-push":
+        pw = _read_password_stdin(args.password_stdin)
+        out = cmd_sync_push(paths, args.local_path, args.host, args.remote_path, args.config, pw)
+    elif args.cmd == "forget":
+        out = cmd_forget(paths, args.host, args.config)
+    else:
+        return 1
+
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except RemoteSshError as exc:
+        print(json.dumps({
+            "ok": False,
+            "code": exc.code,
+            "needsPassword": exc.needs_password,
+            "error": str(exc),
+        }), flush=True)
+        sys.exit(1)
