@@ -144,6 +144,49 @@ public final class AndroidBridge {
     }
 
     @JavascriptInterface
+    public String getShizukuStatus(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"unauthorized\"}";
+        }
+        return ui.getShizukuStatusJson(appContext);
+    }
+
+    @JavascriptInterface
+    public String requestShizukuPermission(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"unauthorized\"}";
+        }
+        return ui.requestShizukuPermissionJson(appContext);
+    }
+
+    @JavascriptInterface
+    public String setShizukuScope(String token, String scope, boolean enabled) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"unauthorized\"}";
+        }
+        return ui.setShizukuScopeJson(appContext, scope, enabled);
+    }
+
+    @JavascriptInterface
+    public String openShizukuManager(String token) {
+        if (!matchesNativeBridgeToken(token)) {
+            return "{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"unauthorized\"}";
+        }
+        return ui.openShizukuManagerJson(appContext);
+    }
+
+    @JavascriptInterface
+    public void shizukuHubCall(String token, final String callId, final String requestJson) {
+        final String qId = org.json.JSONObject.quote(callId == null ? "" : callId);
+        if (!matchesNativeBridgeToken(token)) {
+            ui.evaluateJs("window.__agShizukuResolve&&window.__agShizukuResolve("
+                    + qId + ",{\"ok\":false,\"code\":\"UNAUTHORIZED\",\"error\":\"unauthorized\"});");
+            return;
+        }
+        ui.shizukuHubCallAsync(appContext, callId, requestJson);
+    }
+
+    @JavascriptInterface
     public void sshRemoteCall(String token, final String callId, final String requestJson) {
         final String qId = org.json.JSONObject.quote(callId == null ? "" : callId);
         if (!matchesNativeBridgeToken(token)) {

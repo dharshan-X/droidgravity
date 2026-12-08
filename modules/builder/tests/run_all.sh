@@ -19,7 +19,7 @@ find "$BUILDER_DIR" -name "*.sh" | while read -r shfile; do
 done
 
 echo -e "\n${BLUE}=== [2/2] Running Python Unit Tests ===${NC}"
-for test_file in "$SCRIPT_DIR"/test_*.py; do
+for test_file in "$SCRIPT_DIR"/test_*.py "$SCRIPT_DIR"/verify_aidl_wire_codes.py; do
     echo -e "${BLUE}--> Running $(basename "$test_file")...${NC}"
     python3 "$test_file"
 done

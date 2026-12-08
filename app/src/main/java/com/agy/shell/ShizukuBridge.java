@@ -2,27 +2,49 @@ package com.agy.shell;
 
 import android.content.Context;
 
+import org.json.JSONObject;
+
 /**
- * Rootless shell access through the bundled Shizuku `rish` bridge.
- * No Shizuku API library is linked; `rish` is executed as a child process.
+ * Rootless privileged shell access backed by ShizukuPlusManager (direct
+ * Shizuku / Shizuku+ Binder IPC with bundled rish fallback).
  */
 public final class ShizukuBridge {
 
-    private final RishLocator locator;
-    private final RishExecutor executor;
+    private final ShizukuPlusManager manager;
 
     public ShizukuBridge(Context context) {
-        this.locator = new RishLocator(context);
-        this.executor = new RishExecutor(context);
+        this.manager = ShizukuPlusManager.getInstance(context);
+    }
+
+    public ShizukuPlusManager getManager() {
+        return manager;
+    }
+
+    public boolean isBinderConnected() {
+        return manager.isBinderAlive();
+    }
+
+    public boolean isEnhancedApiSupported() {
+        return manager.isEnhancedApiSupported();
     }
 
     public boolean isAvailable() {
-        java.io.File rish = locator.rishBinary();
-        return rish.exists() && rish.canExecute();
+        return (manager.isBinderAlive() && manager.isPermissionGranted()) || manager.isRishExecutable();
     }
 
-    /** Runs `cmd` as shell via rish. Returns combined stdout/stderr; errors are text. */
+    public JSONObject getStatusJson() {
+        return manager.getStatusJson(false);
+    }
+
+    /** Runs `cmd` via Binder IPC (when attached & granted) or bundled rish fallback. */
     public String exec(String cmd) {
-        return executor.exec(cmd);
+        ShizukuPlusManager.ShellResult res = manager.runShellCommand(cmd, 30000L, false);
+        if (!res.ok) {
+            if (!res.stderr.isEmpty()) {
+                return res.stdout.isEmpty() ? ("error: " + res.stderr) : (res.stdout + "\n" + res.stderr);
+            }
+            return res.stdout.isEmpty() ? ("error: exited " + res.exitCode) : res.stdout;
+        }
+        return res.stdout;
     }
 }

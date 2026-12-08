@@ -3,6 +3,8 @@ package com.agy.bridge;
 import android.util.Log;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import com.agy.ui.MainActivity;
 import com.agy.util.SensitiveDataRedactor;
@@ -16,6 +18,7 @@ public final class UiBridge {
     private static final String TAG = "AndroidBridge";
 
     private volatile WeakReference<MainActivity> activityRef;
+    private final ExecutorService shizukuExecutor = Executors.newCachedThreadPool();
 
     public void setActivity(MainActivity activity) {
         this.activityRef = activity != null ? new WeakReference<MainActivity>(activity) : null;
@@ -117,6 +120,66 @@ public final class UiBridge {
 
     public String getSshHostStatusJson(android.content.Context context, boolean includeSecret) {
         return com.agy.ssh.SshHostManager.getInstance(context).getStatusJson(includeSecret).toString();
+    }
+
+    public String getShizukuStatusJson(android.content.Context context) {
+        return com.agy.shell.ShizukuPlusManager.getInstance(context).getStatusJson(false).toString();
+    }
+
+    public String requestShizukuPermissionJson(android.content.Context context) {
+        return com.agy.shell.ShizukuPlusManager.getInstance(context).requestPermission().toString();
+    }
+
+    public String setShizukuScopeJson(android.content.Context context, String scope, boolean enabled) {
+        org.json.JSONObject out = new org.json.JSONObject();
+        try {
+            boolean updated = com.agy.shell.ShizukuPlusPrefs.setScopeEnabled(context, scope, enabled);
+            out.put("ok", updated);
+            out.put("scopes", com.agy.shell.ShizukuPlusPrefs.toJson(context));
+        } catch (Exception ignored) {
+        }
+        return out.toString();
+    }
+
+    public String openShizukuManagerJson(android.content.Context context) {
+        return com.agy.shell.ShizukuPlusManager.getInstance(context).openManagerApp().toString();
+    }
+
+    public void shizukuHubCallAsync(final android.content.Context context, final String callId, final String requestJson) {
+        final String qId = org.json.JSONObject.quote(callId == null ? "" : callId);
+        shizukuExecutor.submit(new Runnable() {
+            @Override
+            public void run() {
+                String payloadStr = "{\"ok\":false,\"error\":\"dispatch failed\"}";
+                try {
+                    org.json.JSONObject req = (requestJson != null && !requestJson.trim().isEmpty())
+                            ? new org.json.JSONObject(requestJson)
+                            : new org.json.JSONObject();
+                    String cmd = req.optString("command", "shizuku_status");
+                    org.json.JSONObject args = req.optJSONObject("payload");
+                    if (args == null) {
+                        args = req;
+                    }
+                    com.agy.gateway.handlers.ShizukuPlusHandler handler =
+                            new com.agy.gateway.handlers.ShizukuPlusHandler(
+                                    context,
+                                    com.agy.gateway.GatewayTokenManager.getInstance(context));
+                    org.json.JSONObject res = handler.handle(cmd, args, "", true);
+                    if (res != null) {
+                        payloadStr = res.toString();
+                    }
+                } catch (Throwable t) {
+                    try {
+                        org.json.JSONObject err = new org.json.JSONObject();
+                        err.put("ok", false);
+                        err.put("error", t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                        payloadStr = err.toString();
+                    } catch (Exception ignored) {
+                    }
+                }
+                evaluateJs("window.__agShizukuResolve&&window.__agShizukuResolve(" + qId + "," + payloadStr + ");");
+            }
+        });
     }
 
     public void evaluateJs(final String script) {

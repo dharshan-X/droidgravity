@@ -84,6 +84,7 @@ web/
 │       ├── side_panel_browser.js
 │       ├── ssh_remote.js         # Выбор Local Computer / SSH Host, обзор папок, pull/push синхронизация
 │       ├── effort_context.js     # Слайдер Effort, кольцевой индикатор контекста и тепловая карта токенов
+│       ├── shizuku_plus.js       # Настройка и диагностика Shizuku+ API, прав доступа (scopes) и Plus-модулей
 │       ├── terminal_mobile.js    # Панель Extra Keys, IME-ресайз, шрифт и буфер для xterm.js
 │       └── startup_ready.js
 ├── src/                          # Модульные исходники фрагментов бандлов
@@ -117,7 +118,8 @@ web/
 | **`patches/touch_model_menu.js`** | IIFE | ~6.7 KB | Адаптация hover-меню выбора моделей Base UI под сенсорный ввод. |
 | **`patches/theme_sync.js`** | IIFE | ~15 KB | MutationObserver за классами `<html>`/`<body>`, CSS-токены и SVG-визуалы темы `Halloween` (луна/летучие мыши, паутина, фонарь `#ag-halloween-fx`, подсветка композера) и передача темы/варианта в нативный Android. |
 | **`patches/ssh_remote.js`** | IIFE | ~25 KB | Мост и UI для выбора `Local Computer` / `SSH Host`, обзора папок и pull/push синхронизации. |
-| **`patches/effort_context.js`** | IIFE | ~16 KB | Слайдер `Effort <Level>` для выбора усилий модели, круговой индикатор контекста в строке `Ask anything` и раскрывающаяся тепловая карта токенов. |
+| **`patches/shizuku_plus.js`** | IIFE | ~19 KB | Hub-модалка и bridge-обвязка для Shizuku+ API: живой статус сервера (`shizuku_plus`/`shizuku`/`rish_only`), запрос прав, 6 скоупов безопасности, пробы `id`/`server_stats` и чтение логов сервера. |
+| **`patches/effort_context.js`** | IIFE | ~39 KB | Слайдер `Effort <Level>` для выбора усилий модели, круговой индикатор контекста в строке `Ask anything` и раскрывающаяся тепловая карта токенов. |
 | **`patches/startup_ready.js`** | IIFE | ~4.7 KB | Детектор первого полезного рендера DOM и перехватчик JS-ошибок для `AndroidBridge`. |
 | **`main.js`** | Raw + Patch | ~9.5 MB | Рабочий бандл React UI, пропатченный скриптом `patch_main.py`. |
 
@@ -183,6 +185,7 @@ web/
 | `setSshHostEnabled` | `(token: string, enabled: boolean) => string` | Включает или останавливает нативный OpenSSH сервер (`sshd`) после проверки `blobBridgeToken` и возвращает JSON-статус. |
 | `getSshHostStatus` | `(token: string) => string` | Возвращает JSON-статус SSH-хоста (`running`, `port`, LAN IP, `adb_command`); поле `initial_password` выдаётся только при валидном `blobBridgeToken`. |
 | `sshRemoteCall` | `(token: string, callId: string, reqJson: string) => void` | Асинхронный токен-защищённый вызов `agy-ssh-remote` (`list_hosts`, `probe`, `ls`, `sync_pull`, `sync_push`, `forget`) с возвратом результата в `window.__agSshRemoteResolve`. |
+| `getShizukuStatus` / `requestShizukuPermission` / `setShizukuScope` / `openShizukuManager` / `shizukuHubCall` | `(token: string, ...) => string / void` | Токен-защищённое управление интеграцией Shizuku+ API, пермишенами, скоупами `ShizukuPlusPrefs` и асинхронными вызовами Hub (`window.__agShizukuResolve`). |
 | `openDirectoryPicker` | `() => void` | Запускает системный диалог выбора папки (SAF Document Tree) для открытия проекта. |
 | `saveBlob` | `(token, base64, filename, mime) => void` | Безопасное сохранение сгенерированных веб-интерфейсом блобов в хранилище `Downloads`. |
 

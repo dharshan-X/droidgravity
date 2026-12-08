@@ -67,6 +67,11 @@ src/patches/ssh_remote/bridge.js
 src/patches/ssh_remote/ui.js
 src/patches/ssh_remote/install.js
 
+bundle iife patches/shizuku_plus.js
+src/patches/shizuku_plus/bridge.js
+src/patches/shizuku_plus/modal.js
+src/patches/shizuku_plus/install.js
+
 bundle iife patches/effort_context.js
 src/patches/effort_context/styles.js
 src/patches/effort_context/effort_slider.js

@@ -35,10 +35,15 @@ public final class ExecHandler {
     }
 
     public JSONObject handle(JSONObject payload) {
+        return handle(payload, "");
+    }
+
+    public JSONObject handle(JSONObject payload, String authToken) {
         String cmd = payload.optString("cmd", "").trim();
         String source = payload.optString("source", "agent");
         long timeoutMs = payload.optLong("timeout_ms", 30000);
         boolean useRish = payload.optBoolean("rish", false);
+        boolean detached = payload.optBoolean("detached", false);
         boolean unsandboxed = payload.optBoolean("unsandboxed", false);
         String cwdPath = payload.optString("cwd", context.getFilesDir().getAbsolutePath());
 
@@ -52,6 +57,10 @@ public final class ExecHandler {
                 err.put("error", "empty command");
             } catch (Exception ignored) {}
             return err;
+        }
+
+        if (useRish) {
+            return handleElevatedShizuku(cmd, source, cmdId, startTime, timeoutMs, detached, payload, authToken);
         }
 
         if (BuildConfig.DEBUG) {
@@ -182,6 +191,48 @@ public final class ExecHandler {
             resp.put("ok", "SUCCESS".equals(status));
             resp.put("sandboxed", sandboxed);
             resp.put("sandbox_tier", sandboxTier);
+        } catch (Exception ignored) {}
+        return resp;
+    }
+
+    private JSONObject handleElevatedShizuku(String cmd, String source, String cmdId, long startTime,
+                                             long timeoutMs, boolean detached, JSONObject payload, String authToken) {
+        com.agy.gateway.GatewayTokenManager tokMgr = com.agy.gateway.GatewayTokenManager.getInstance(context);
+        String tokenCandidate = (authToken != null && !authToken.isEmpty())
+                ? authToken : payload.optString("auth_token", "");
+        if (!tokMgr.isValid(tokenCandidate)) {
+            JSONObject err = new JSONObject();
+            try {
+                err.put("ok", false);
+                err.put("code", "UNAUTHORIZED_SANDBOX");
+                err.put("error", "Elevated rish/shizuku exec requires valid X-Agy-Gateway-Token (blocked inside agy-sandbox).");
+            } catch (Exception ignored) {}
+            return err;
+        }
+        if (!com.agy.shell.ShizukuPlusPrefs.isScopeEnabled(context, com.agy.shell.ShizukuPlusPrefs.SCOPE_SHELL_EXEC)) {
+            JSONObject err = new JSONObject();
+            try {
+                err.put("ok", false);
+                err.put("code", "SCOPE_DISABLED");
+                err.put("error", "Scope 'shell_exec' is disabled in Shizuku+ Settings.");
+            } catch (Exception ignored) {}
+            return err;
+        }
+        com.agy.shell.ShizukuPlusManager mgr = com.agy.shell.ShizukuPlusManager.getInstance(context);
+        com.agy.shell.ShizukuPlusManager.ShellResult res = mgr.runShellCommand(cmd, timeoutMs, detached);
+        String status = res.timedOut ? "TIMEOUT" : (res.ok ? "SUCCESS" : "FAILED");
+        long durationMs = res.durationMs;
+        CommandRecord record = new CommandRecord(cmdId, startTime, cmd, res.exitCode, durationMs, res.stdout, res.stderr, status, source);
+        if (history != null) {
+            history.record(record);
+        }
+        JSONObject resp = record.toJson();
+        try {
+            resp.put("ok", res.ok);
+            resp.put("sandboxed", false);
+            resp.put("sandbox_tier", 0);
+            resp.put("transport", res.transport);
+            resp.put("detached", res.detached);
         } catch (Exception ignored) {}
         return resp;
     }

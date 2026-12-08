@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""
+agy-plus - Unified CLI for DroidGravity's Shizuku+ API & Privileged Gateway.
+Communicates over HTTP with Android SystemGatewayServer (127.0.0.1:45160/45161)
+using the elevation token from $HOME/.config/agy/gateway.token (unreachable
+inside agy-sandbox unless BypassSandbox=true).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import sys
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _is_sandboxed() -> bool:
+    return (
+        os.environ.get("AGY_SANDBOX_ACTIVE") == "1"
+        and os.environ.get("AGY_SANDBOX_BYPASS") != "1"
+    )
+
+
+def _resolve_gateway_url() -> str:
+    env_url = os.environ.get("AGY_GATEWAY_URL", "").strip()
+    if env_url:
+        return env_url
+    candidates = []
+    home = os.environ.get("HOME", "").strip()
+    if home:
+        candidates.append(os.path.join(home, "logs", "gateway.port"))
+    candidates.extend([
+        "/data/user/0/com.agy.dev/files/logs/gateway.port",
+        "/data/user/0/com.agy/files/logs/gateway.port",
+    ])
+    for pfile in candidates:
+        try:
+            if os.path.isfile(pfile):
+                with open(pfile, "r", encoding="utf-8") as f:
+                    port = f.read().strip()
+                if port.isdigit():
+                    return f"http://127.0.0.1:{port}/gateway"
+        except OSError:
+            pass
+    is_dev = (
+        os.environ.get("DEV_MODE") == "1"
+        or os.environ.get("AGY_APPLICATION_ID") == "com.agy.dev"
+        or "com.agy.dev" in home
+    )
+    return "http://127.0.0.1:45161/gateway" if is_dev else "http://127.0.0.1:45160/gateway"
+
+
+def _resolve_token() -> str:
+    env_tok = os.environ.get("AGY_GATEWAY_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    candidates = []
+    home = os.environ.get("HOME", "").strip()
+    if home:
+        candidates.append(os.path.join(home, ".config", "agy", "gateway.token"))
+    candidates.extend([
+        "/data/user/0/com.agy.dev/files/.config/agy/gateway.token",
+        "/data/user/0/com.agy/files/.config/agy/gateway.token",
+    ])
+    for tfile in candidates:
+        try:
+            if os.path.isfile(tfile):
+                with open(tfile, "r", encoding="utf-8") as f:
+                    tok = f.read().strip()
+                if tok:
+                    return tok
+        except OSError:
+            pass
+    return ""
+
+
+def _post(command: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    url = _resolve_gateway_url()
+    body = json.dumps({"command": command, "payload": payload}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    tok = _resolve_token()
+    if tok:
+        headers["X-Agy-Gateway-Token"] = tok
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def attempt(target_url: str) -> Dict[str, Any]:
+        req = urllib.request.Request(target_url, data=body, headers=headers)
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        return attempt(url)
+    except (urllib.error.URLError, OSError) as exc:
+        if not os.environ.get("AGY_GATEWAY_URL"):
+            alt = "http://127.0.0.1:45160/gateway" if ":45161/" in url else "http://127.0.0.1:45161/gateway"
+            try:
+                return attempt(alt)
+            except Exception:
+                pass
+        return {"ok": False, "code": "GATEWAY_UNREACHABLE", "error": str(exc)}
+
+
+def _coerce(raw: str) -> Any:
+    low = raw.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit()):
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    try:
+        if "." in raw:
+            return float(raw)
+    except ValueError:
+        pass
+    return raw
+
+
+def _parse_kv_and_pos(rest: List[str]) -> Tuple[List[str], Dict[str, Any]]:
+    pos: List[str] = []
+    kv: Dict[str, Any] = {}
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith("--"):
+            key = tok[2:].replace("-", "_")
+            if "=" in key:
+                k, v = key.split("=", 1)
+                kv[k] = _coerce(v)
+            elif i + 1 < len(rest) and not rest[i + 1].startswith("--"):
+                kv[key] = _coerce(rest[i + 1])
+                i += 1
+            else:
+                kv[key] = True
+        else:
+            pos.append(tok)
+        i += 1
+    return pos, kv
+
+
+def _map_domain_args(domain: str, pos: List[str], kv: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    action = pos[0].replace("-", "_") if pos else ""
+    args = pos[1:]
+    payload: Dict[str, Any] = {"action": action}
+
+    if domain == "pkg":
+        if action in ("install",) and args and "apkPath" not in kv:
+            payload["apkPath"] = args[0]
+        elif action in ("grant", "revoke") and len(args) >= 2:
+            payload.setdefault("packageName", args[0])
+            payload.setdefault("permission", args[1])
+        elif args:
+            payload.setdefault("packageName", args[0])
+    elif domain == "am":
+        if action == "standby_bucket" and len(args) >= 2:
+            payload.setdefault("packageName", args[0])
+            payload.setdefault("bucket", int(args[1]))
+        elif action == "process_limit" and args:
+            payload.setdefault("limit", int(args[0]))
+        elif args:
+            payload.setdefault("packageName", args[0])
+    elif domain == "backup":
+        if action in ("dump_settings",) and args:
+            payload.setdefault("namespace", args[0])
+        elif action == "restore_settings" and len(args) >= 2:
+            payload.setdefault("namespace", args[0])
+            payload.setdefault("settings", json.loads(args[1]))
+        elif action == "stream_split" and len(args) >= 2:
+            payload.setdefault("packageName", args[0])
+            payload.setdefault("splitName", args[1])
+        elif args:
+            payload.setdefault("packageName", args[0])
+            if len(args) >= 2 and action in ("stream_apk", "backup_ext", "backup_obb"):
+                payload.setdefault("outPath", args[1])
+            elif len(args) >= 2 and action in ("restore_ext", "restore_obb"):
+                payload.setdefault("tarPath", args[1])
+    elif domain == "storage":
+        if action in ("copy", "cp") and len(args) >= 2:
+            payload.setdefault("srcPath", args[0])
+            payload.setdefault("destPath", args[1])
+        elif action == "content" and args:
+            payload.setdefault("uri", args[0])
+        elif args:
+            payload.setdefault("path", args[0])
+            if action == "write" and len(args) >= 2:
+                payload.setdefault("text", args[1])
+            elif action == "restore_tar" and len(args) >= 2:
+                payload.setdefault("tarPath", args[1])
+    elif domain == "inspect":
+        if action == "dumpsys" and args:
+            payload.setdefault("service", args[0])
+        elif action in ("open_files",) and args:
+            payload.setdefault("pid", int(args[0]))
+        elif action == "proc" and len(args) >= 2:
+            payload.setdefault("pid", int(args[0]))
+            payload.setdefault("file", args[1])
+        elif action in ("query", "query_provider") and args:
+            action = "query_provider"
+            payload["action"] = action
+            payload.setdefault("uri", args[0])
+            if len(args) >= 2:
+                payload.setdefault("projection", args[1])
+        elif action in ("call", "call_provider") and len(args) >= 2:
+            action = "call_provider"
+            payload["action"] = action
+            payload.setdefault("uri", args[0])
+            payload.setdefault("method", args[1])
+            if len(args) >= 3:
+                payload.setdefault("arg", args[2])
+        elif action == "dump_heap" and len(args) >= 2:
+            payload.setdefault("pid", int(args[0]))
+            payload.setdefault("destPath", args[1])
+        elif args:
+            payload.setdefault("packageName", args[0])
+    elif domain == "ai":
+        if action == "pixel" and len(args) >= 2:
+            payload.setdefault("x", int(args[0]))
+            payload.setdefault("y", int(args[1]))
+        elif action == "tap" and len(args) >= 2:
+            payload.setdefault("x", float(args[0]))
+            payload.setdefault("y", float(args[1]))
+        elif action == "swipe" and len(args) >= 4:
+            payload.setdefault("x1", float(args[0]))
+            payload.setdefault("y1", float(args[1]))
+            payload.setdefault("x2", float(args[2]))
+            payload.setdefault("y2", float(args[3]))
+            if len(args) >= 5:
+                payload.setdefault("durationMs", int(args[4]))
+        elif action in ("text", "clipboard_set") and args:
+            payload.setdefault("text", " ".join(args))
+        elif action == "keyevent" and args:
+            payload.setdefault("keyCode", int(args[0]))
+        elif action in ("screenshot",) and args:
+            payload.setdefault("outPath", args[0])
+        elif action == "capture_layer" and args:
+            payload.setdefault("layerId", int(args[0]))
+            if len(args) >= 2:
+                payload.setdefault("outPath", args[1])
+        elif action == "appops_get" and len(args) >= 2:
+            payload.setdefault("packageName", args[0])
+            payload.setdefault("op", args[1])
+        elif action == "appops_set" and len(args) >= 3:
+            payload.setdefault("packageName", args[0])
+            payload.setdefault("op", args[1])
+            payload.setdefault("mode", args[2])
+    elif domain == "device":
+        if action in ("airplane", "wifi", "bt", "bluetooth", "data", "mobile_data", "nfc", "auto_brightness", "auto_rotate", "animations") and args:
+            payload.setdefault("enabled", args[0].lower() in ("on", "true", "1", "enable"))
+        elif action == "usb" and args:
+            payload.setdefault("function", args[0])
+        elif action == "reboot" and args:
+            payload.setdefault("reason", args[0])
+        elif action == "brightness" and args:
+            payload.setdefault("level", int(args[0]))
+        elif action == "timeout" and args:
+            payload.setdefault("ms", int(args[0]))
+        elif action == "font_scale" and args:
+            payload.setdefault("scale", float(args[0]))
+        elif action == "volume_get" and args:
+            payload.setdefault("stream", int(args[0]))
+        elif action == "volume_set" and len(args) >= 2:
+            payload.setdefault("stream", int(args[0]))
+            payload.setdefault("level", int(args[1]))
+        elif action == "setting_get" and len(args) >= 2:
+            payload.setdefault("namespace", args[0])
+            payload.setdefault("key", args[1])
+        elif action == "setting_put" and len(args) >= 3:
+            payload.setdefault("namespace", args[0])
+            payload.setdefault("key", args[1])
+            payload.setdefault("value", args[2])
+    elif domain == "wm":
+        if action == "resizable" and len(args) >= 2:
+            payload.setdefault("packageName", args[0])
+            payload.setdefault("enabled", args[1].lower() in ("on", "true", "1"))
+        elif action in ("bubble", "always_on_top") and len(args) >= 2:
+            payload.setdefault("taskId", int(args[0]))
+            payload.setdefault("enabled", args[1].lower() in ("on", "true", "1"))
+        elif action in ("immersive", "dex_high_refresh") and args:
+            payload.setdefault("enabled", args[0].lower() in ("on", "true", "1"))
+    elif domain == "display":
+        if action == "size" and len(args) >= 2:
+            payload.setdefault("width", int(args[0]))
+            payload.setdefault("height", int(args[1]))
+        elif action == "density" and args:
+            payload.setdefault("dpi", int(args[0]))
+    elif domain == "statusbar":
+        if action in ("add", "remove") and args:
+            payload.setdefault("tile", args[0])
+        elif action == "move" and len(args) >= 2:
+            payload.setdefault("tile", args[0])
+            payload.setdefault("position", int(args[1]))
+        elif action == "set_tiles" and args:
+            payload.setdefault("tiles", args[0])
+        elif action == "click" and args:
+            payload.setdefault("component", args[0])
+    elif domain == "tasks":
+        if action in ("start", "remove", "thumb", "thumbnail") and args:
+            payload.setdefault("taskId", int(args[0]))
+            if len(args) >= 2 and action in ("thumb", "thumbnail"):
+                payload.setdefault("outPath", args[1])
+    elif domain == "pii":
+        if action == "send_sms" and len(args) >= 2:
+            payload.setdefault("recipient", args[0])
+            payload.setdefault("body", " ".join(args[1:]))
+        elif action == "sms" and args:
+            payload.setdefault("folder", args[0])
+    elif domain in ("patcher", "overlay", "dhizuku"):
+        if args:
+            payload.setdefault("packageName", args[0])
+
+    payload.update(kv)
+    cmd_map = {
+        "pkg": "plus_pkg",
+        "am": "plus_am",
+        "backup": "plus_backup",
+        "storage": "plus_storage",
+        "inspect": "plus_inspect",
+        "ai": "plus_ai",
+        "device": "plus_device",
+        "wm": "plus_wm",
+        "display": "plus_display",
+        "statusbar": "plus_statusbar",
+        "tasks": "plus_tasks",
+        "pii": "plus_pii",
+        "patcher": "plus_patcher",
+        "overlay": "plus_overlay",
+        "continuity": "plus_continuity",
+        "dhizuku": "plus_dhizuku",
+    }
+    return cmd_map[domain], payload
+
+
+def _emit(res: Dict[str, Any], as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(res, indent=2))
+    elif res.get("ok"):
+        if "stdout" in res:
+            if res["stdout"]:
+                print(res["stdout"])
+        elif "output" in res:
+            if res["output"]:
+                print(res["output"])
+        elif "hierarchy" in res:
+            print(res["hierarchy"])
+        else:
+            print(json.dumps(res, indent=2))
+    else:
+        code = res.get("code", "ERROR")
+        print(f"[{code}] {res.get('error', 'request failed')}", file=sys.stderr)
+        return 1
+    return 0 if res.get("ok") else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="agy-plus",
+        description="DroidGravity Shizuku+ API & Privileged Gateway CLI",
+    )
+    parser.add_argument("--json", action="store_true", help="Output raw JSON")
+    parser.add_argument("--timeout", type=float, default=30.0, help="Gateway HTTP timeout in seconds")
+
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_st = sub.add_parser("status", help="Inspect Shizuku/Shizuku+ Binder, UID, flavor, and scopes")
+    p_st.add_argument("--probe", action="store_true", help="Live probe rish fallback")
+
+    p_perm = sub.add_parser("permission", help="Request Shizuku permission or open manager")
+    p_perm.add_argument("action", choices=["request", "open-manager"], nargs="?", default="request")
+
+    p_scope = sub.add_parser("scope", help="View or set DroidGravity Shizuku+ capability scopes")
+    p_scope.add_argument("action", choices=["list", "set"], nargs="?", default="list")
+    p_scope.add_argument("name", nargs="?")
+    p_scope.add_argument("state", choices=["on", "off", "true", "false"], nargs="?")
+
+    p_ex = sub.add_parser("exec", help="Execute command via direct Shizuku Binder IPC (rish fallback)")
+    p_ex.add_argument("--detached", action="store_true", help="Run detached (SHIZUKU_DETACHED=1)")
+    p_ex.add_argument("--timeout-ms", type=int, default=30000)
+    p_ex.add_argument("command", nargs=argparse.REMAINDER)
+
+    sub.add_parser("logs", help="Read recent Shizuku+ server activity logs")
+
+    for domain in (
+        "pkg", "am", "backup", "storage", "inspect", "ai", "device",
+        "wm", "display", "statusbar", "tasks", "pii", "patcher",
+        "overlay", "continuity", "dhizuku",
+    ):
+        p_d = sub.add_parser(domain, help=f"Invoke plus_{domain} action [--key val ...]")
+        p_d.add_argument("args", nargs=argparse.REMAINDER)
+
+    args = parser.parse_args()
+    if not args.cmd:
+        parser.print_help()
+        return 0
+
+    if args.cmd == "status":
+        return _emit(_post("shizuku_status", {"probe": bool(args.probe)}, args.timeout), args.json)
+
+    if _is_sandboxed():
+        err = {
+            "ok": False,
+            "code": "UNAUTHORIZED_SANDBOX",
+            "error": "agy-plus privileged operations are blocked inside AGY_SANDBOX_ACTIVE=1. Re-run with BypassSandbox=true.",
+        }
+        return _emit(err, args.json)
+
+    if args.cmd == "permission":
+        act = "open_manager" if args.action == "open-manager" else "request"
+        return _emit(_post("shizuku_permission", {"action": act}, args.timeout), args.json)
+
+    if args.cmd == "scope":
+        if args.action == "set":
+            if not args.name or not args.state:
+                print("usage: agy-plus scope set <scope> <on|off>", file=sys.stderr)
+                return 2
+            en = args.state in ("on", "true")
+            return _emit(_post("shizuku_config", {"scope": args.name, "enabled": en}, args.timeout), args.json)
+        return _emit(_post("shizuku_config", {}, args.timeout), args.json)
+
+    if args.cmd == "exec":
+        cmd_parts = list(args.command or [])
+        if cmd_parts and cmd_parts[0] == "--":
+            cmd_parts = cmd_parts[1:]
+        cmd_str = " ".join(cmd_parts) if len(cmd_parts) == 1 else " ".join(shlex.quote(c) for c in cmd_parts)
+        timeout = max(args.timeout, (args.timeout_ms / 1000.0) + 5.0)
+        return _emit(_post("shizuku_exec", {"cmd": cmd_str, "detached": args.detached, "timeout_ms": args.timeout_ms}, timeout), args.json)
+
+    if args.cmd == "logs":
+        return _emit(_post("shizuku_logs", {}, args.timeout), args.json)
+
+    pos, kv = _parse_kv_and_pos(list(args.args or []))
+    if not pos:
+        print(f"usage: agy-plus {args.cmd} <action> [args...] [--key val]", file=sys.stderr)
+        return 2
+    gw_cmd, payload = _map_domain_args(args.cmd, pos, kv)
+    return _emit(_post(gw_cmd, payload, args.timeout), args.json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

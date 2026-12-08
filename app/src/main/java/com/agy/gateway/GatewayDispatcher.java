@@ -19,11 +19,16 @@ public final class GatewayDispatcher {
     private final LogRingBuffer logBuffer;
     private final com.agy.log.CommandHistory commandHistory;
     private final ExecHandler execHandler;
+    private final ShizukuPlusHandler shizukuPlusHandler;
 
     private final com.agy.browser.AgentBrowserManager agentBrowserManager;
     private final Context appContext;
 
     public GatewayDispatcher(Context context, LogRingBuffer logBuffer) {
+        this(context, logBuffer, GatewayTokenManager.getInstance(context));
+    }
+
+    public GatewayDispatcher(Context context, LogRingBuffer logBuffer, GatewayTokenManager tokenManager) {
         this.appContext = context.getApplicationContext();
         this.notificationHandler = new NotificationHandler(context);
         this.browserHandler = new BrowserHandler(context);
@@ -33,12 +38,20 @@ public final class GatewayDispatcher {
         this.logBuffer = logBuffer;
         this.commandHistory = new com.agy.log.CommandHistory();
         this.execHandler = new ExecHandler(context, this.commandHistory, logBuffer);
+        this.shizukuPlusHandler = new ShizukuPlusHandler(context, tokenManager);
         this.agentBrowserManager = com.agy.browser.AgentBrowserManager.getInstance(context);
     }
 
     public JSONObject dispatch(String command, JSONObject payload) {
+        return dispatch(command, payload, "");
+    }
+
+    public JSONObject dispatch(String command, JSONObject payload, String authToken) {
         if (payload == null) {
             payload = new JSONObject();
+        }
+        if (ShizukuPlusHandler.handles(command)) {
+            return shizukuPlusHandler.handle(command, payload, authToken, false);
         }
 
         switch (command) {
@@ -74,7 +87,7 @@ public final class GatewayDispatcher {
                 } catch (Exception ignored) {}
                 return logsResp;
             case "exec":
-                return execHandler.handle(payload);
+                return execHandler.handle(payload, authToken);
             case "commands":
                 JSONObject cmdResp = new JSONObject();
                 try {

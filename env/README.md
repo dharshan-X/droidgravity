@@ -28,6 +28,7 @@ env/
 │   │   ├── agy-daemon      # Фоновый автономный диспетчер задач и планировщик
 │   │   ├── agy-fix-paths   # Утилита динамической нормализации шебангов и путей
 │   │   ├── agy-notify      # Утилита управления системными уведомлениями Android
+│   │   ├── agy-plus        # CLI для Shizuku+ API (Binder exec, storage, pkg, ai, device, wm, pii)
 │   │   ├── agy-run         # Запуск скриптов на noexec-разделах (/storage/emulated/0)
 │   │   ├── agy-sandbox     # Двухуровневая Android-песочница (Tier 1 LD_PRELOAD + Tier 2 proot)
 │   │   ├── agy-ssh         # Менеджер нативного OpenSSH хоста (sshd, ключи, пароли, порт)

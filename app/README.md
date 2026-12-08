@@ -40,20 +40,22 @@ graph TD
     end
 
     subgraph Gateway_Layer ["Системный шлюз (System Gateway)"]
-        CSS --> SGS["SystemGatewayServer (HTTP Server на 127.0.0.1:45161)"]
+        CSS --> SGS["SystemGatewayServer (HTTP Server на 127.0.0.1:45160/45161 + GatewayTokenManager)"]
         SGS --> GD["GatewayDispatcher"]
         GD --> NH["NotificationHandler (Каналы задач и алертов)"]
         GD --> BH["BrowserHandler (Открытие системного браузера)"]
         GD --> PH["PowerHandler (Управление частичными WakeLock)"]
-        GD --> CH["ClipboardHandler (Чтение/запись системного буфера)"]
+        GD --> CH["ClipboardHandler (Буфер + Shizuku+ PrivilegedDataSource fallback)"]
         GD --> DH["DeviceHandler (Батарея, сеть, вибро, тосты)"]
-        GD --> EH["ExecHandler (agy-sandbox Tier 1/2 и rish)"]
+        GD --> EH["ExecHandler (agy-sandbox Tier 1/2 и Shizuku Binder/rish)"]
+        GD --> SPH["ShizukuPlusHandler + plus/* (pkg, storage, inspect, ai, device, wm, pii)"]
     end
 
     subgraph Platform_Layer ["Интеграция с Android"]
         AFP["AppFileProvider (${applicationId}.fileprovider)"]
+        SP["ShizukuProvider (${applicationId}.shizuku)"]
         DCH["DocumentsContractHelper (Преобразование SAF в /storage/...)"]
-        SHB["ShizukuBridge / RishExecutor (ADB Shell uid=2000)"]
+        SHB["ShizukuBridge / ShizukuPlusManager (Direct Binder + Shizuku+ AIDLs + rish)"]
         LIS["LauncherIconSwitcher (Динамическая смена иконки)"]
     end
 
@@ -122,12 +124,13 @@ graph TD
 | `notify` | `NotificationHandler` | Публикация, обновление прогресса и отмена Android-уведомлений в каналах `agy_tasks` и `agy_alerts`. |
 | `open_url` | `BrowserHandler` | Открытие внешних ссылок и системных документов через `UriDispatcher`. |
 | `wakelock` | `PowerHandler` | Захват и освобождение именованных частичных WakeLock'ов для длительных скриптов. |
-| `clipboard` / `clipboard_set` | `ClipboardHandler` | Асинхронное чтение и запись в системный буфер обмена на UI-потоке. |
+| `clipboard` / `clipboard_set` | `ClipboardHandler` | Чтение и запись системного буфера обмена с фолбэком на `ShizukuPlusAPI.PrivilegedDataSource` в фоне на Android 10+. |
 | `system_info` | `DeviceHandler` | Сбор телеметрии: уровень заряда батареи, статус зарядки, современный сетевой снимок (`NetworkCapabilities`/`LinkProperties` в `network_details`), свободная память и диск. |
 | `network_status` / `refresh_network` | `DeviceHandler` | Полный снимок DNS, Private DNS, HTTP-прокси, `NO_PROXY` и CA-бандла; `refresh_network` принудительно синхронизирует `resolv.conf`/`hosts`/`proxy.env`/`cert.pem`. |
 | `vibrate` | `DeviceHandler` | Тактильный отклик (Haptic Feedback) заданной длительности. |
 | `toast` | `DeviceHandler` | Отображение нативных всплывающих сообщений (Toast). |
-| `exec` | `ExecHandler` | Выполнение команд в изолированной среде `agy-sandbox` (Tier 1 `LD_PRELOAD` / Tier 2 `proot` через `SandboxPrefs`) или в повышенном `rish` через Shizuku (исключая вложенную песочницу) с таймаутом и захватом потоков. |
+| `exec` | `ExecHandler` | Выполнение команд в изолированной среде `agy-sandbox` (Tier 1 `LD_PRELOAD` / Tier 2 `proot` через `SandboxPrefs`) или через прямой Binder IPC `ShizukuPlusManager` (с токен-защитой `GatewayTokenManager` и откатом на `rish`). |
+| `shizuku_status` / `shizuku_permission` / `shizuku_config` / `shizuku_logs` / `shizuku_exec` / `plus_*` | `ShizukuPlusHandler` | Управление Shizuku+ API: статус (`shizuku_plus`/`shizuku`/`sui`/`rish_only`), запрос прав, скоупы `ShizukuPlusPrefs`, серверные логи, `plus_pkg`, `plus_am`, `plus_backup`, `plus_storage`, `plus_inspect`, `plus_ai`, `plus_device`, `plus_wm`, `plus_display`, `plus_statusbar`, `plus_tasks`, `plus_pii`, `plus_patcher`, `plus_overlay`, `plus_continuity`, `plus_dhizuku`. |
 | `sandbox_audit` | `GatewayDispatcher` | Получение состояния строгой песочницы (`SandboxPrefs`) и последних событий из `logs/sandbox.jsonl`. |
 | `sandbox_config` | `GatewayDispatcher` | Чтение и переключение режима Strict Sandbox (`proot`) с синхронизацией `.gemini/antigravity-app/sandbox.json`. |
 | `ssh_status` | `SshHostManager` | Получение состояния нативного OpenSSH хоста (`running`, `enabled`, порт, `bind`, LAN IP, `adb_command` и `initial_password`). |
@@ -143,15 +146,17 @@ graph TD
 | `/gateway/commands` | `SystemGatewayServer` | История выполненных шлюзом команд и их статусов. |
 | `/gateway/sandbox` | `SystemGatewayServer` | Аудит песочницы и сводка последних заблокированных/разрешенных обращений (`logs/sandbox.jsonl`). |
 | `/gateway/crash` | `SystemGatewayServer` | Диагностический снимок последнего падения ядра. |
+| `/gateway/shizuku` | `SystemGatewayServer` | Быстрый GET-снимок состояния Shizuku / Shizuku+ (`serverFlavor`, `binderAlive`, `permissionGranted`, `scopes`). |
 
 ### 2.4. Безопасность и JavaScript Bridge (`com.agy.bridge`)
 
 Класс `AndroidBridge` предоставляет минимальный, жестко изолированный интерфейс для фронтенда (`@JavascriptInterface`).
 
-- **Защита от сторонних фреймов:** Чувствительные операции (`onUiReady`, `onUiError`, `saveBlob`, `readClipboard`, `writeClipboard`) требуют передачи криптографического токена `blobBridgeToken`, известного только доверенному верхнеуровневому документу. Сравнение токенов производится через `MessageDigest.isEqual` во избежание timing-атак.
+- **Защита от сторонних фреймов:** Чувствительные операции (`onUiReady`, `onUiError`, `saveBlob`, `readClipboard`, `writeClipboard`, управление SSH и Shizuku+ Hub) требуют передачи криптографического токена `blobBridgeToken`, известного только доверенному верхнеуровневому документу. Сравнение токенов производится через `MessageDigest.isEqual` во избежание timing-атак.
+- **Управление Shizuku+ (`ShizukuPlusManager` / `ShizukuPlusPrefs` / `ShizukuPlusHandler`):** `AndroidBridge` экспортирует строго ограниченные `blobBridgeToken` методы `getShizukuStatus`, `requestShizukuPermission`, `setShizukuScope`, `openShizukuManager` и неблокирующий `shizukuHubCall` для UI-модалки; все внешние CLI-вызовы через `SystemGatewayServer` дополнительно проверяют заголовок `X-Agy-Gateway-Token` из недоступного внутри песочницы файла `$HOME/.config/agy/gateway.token` (`GatewayTokenManager`) и opt-in скоупы `ShizukuPlusPrefs`.
 - **Управление песочницей (`SandboxPrefs`):** `AndroidBridge` экспортирует `isStrictSandbox`, `setStrictSandbox` и `getSandboxStatus` для переключателя `"Strict Sandbox (proot)"` в настройках Web UI и синхронизации состояния между WebView и native-утилитой `agy-sandbox`.
 - **Управление SSH-хостом (`SshPrefs` / `SshHostManager`):** `AndroidBridge` экспортирует `isSshHostEnabled`, `setSshHostEnabled(token, enabled)` и токен-защищённый `getSshHostStatus(token)` (скрывающий секрет `initial_password` при несовпадении `blobBridgeToken`), а также неблокирующий `sshRemoteCall(token, callId, requestJson)` для выбора удалённого SSH-хоста и синхронизации проекта обратно через `UiBridge.evaluateJs`; `EnvInstallScheduler` запускает `SshHostManager` после фонового авто-доустановления `openssh` и `openssh-sftp-server` в `SeedPackageInstaller`.
-- **Изоляция:** Из интерфейса `AndroidBridge` исключен доступ к выполнению шелла, отправке произвольных нотификаций и прямому доступу к Shizuku. Все привилегированные операции вынесены в локальный шлюз `SystemGatewayServer`.
+- **Изоляция:** Сторонние фреймы и неавторизованные песочницей процессы (`AGY_SANDBOX_ACTIVE=1`) не могут выполнять привилегированные вызовы `exec`/`plus_*` без токен-авторизации и пользовательских скоупов.
 
 ### 2.5. Темы, вариант Halloween и динамические иконки (`com.agy.theme`)
 

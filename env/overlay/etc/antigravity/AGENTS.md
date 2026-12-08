@@ -87,34 +87,28 @@ AGY includes an ultra-fast, native package manager (`pkg`) written in Bash & AWK
 
 ---
 
-## 4. Elevated Operations via Shizuku (`rish`)
+## 4. Elevated Operations via Shizuku+ (`agy-plus` & `rish`)
 
-The agent has native access to Shizuku's elevated ADB shell (`uid=2000(shell)`):
-- **Executable Location:** `$PREFIX/bin/rish` (invoked via `rish -c "<command>"`).
-- **Service Dependency:** Requires the Shizuku service to be running on the device. If `rish` reports `Server is not running`, ask the user to start Shizuku.
+The agent has tiered access to Shizuku / Shizuku+ (`uid=2000(shell)` or `uid=0` on root):
+- **Primary CLI (`agy-plus`):** Talks directly to DroidGravity's `ShizukuPlusManager` over the local System Gateway (`127.0.0.1:45160/45161`) using typed **Shizuku+ Binder AIDLs** (with stock Shizuku & `rish` fallbacks).
+  - Read-only `agy-plus status` works anywhere; all privileged `exec` and `plus_*` domain calls require `$HOME/.config/agy/gateway.token` (blocked inside `AGY_SANDBOX_ACTIVE=1`, so re-run with `BypassSandbox=true`) AND opt-in scopes enabled in **Settings -> Shizuku+ API Integration -> Configure**.
+  - Key domains: `agy-plus exec`, `agy-plus pkg`, `agy-plus am`, `agy-plus backup`, `agy-plus storage`, `agy-plus inspect`, `agy-plus ai`, `agy-plus device`, `agy-plus wm`, `agy-plus display`, `agy-plus statusbar`, `agy-plus tasks`, `agy-plus pii`, `agy-plus patcher`, `agy-plus overlay`, `agy-plus dhizuku`.
+- **Legacy Shell Fallback (`$PREFIX/bin/rish`):** Invoked via `rish -c "<command>"` (also requires `BypassSandbox=true` and active Shizuku/Shizuku+ service).
 - **Common Elevated Operations:**
-  1. **Restricted Filesystem Access:** Access files in protected directories (e.g. `/storage/emulated/0/Android/data`):
-     ```bash
-     rish -c "ls -la /storage/emulated/0/Android/data"
-     rish -c "cp <src> <dest>"
-     ```
-  2. **APK & Package Management (`pm`):**
-     ```bash
-     rish -c "pm install -r /storage/emulated/0/.../app.apk"
-     rish -c "pm list packages -3"
-     rish -c "pm uninstall com.example.app"
-     ```
-  3. **Activity Management & Diagnostics (`am`, `logcat`, `dumpsys`):**
-     ```bash
-     rish -c "am start -n com.example.app/.MainActivity"
-     rish -c "logcat -d -t 150"
-     rish -c "dumpsys package com.example.app"
-     ```
-  4. **System Properties & Settings:**
-     ```bash
-     rish -c "getprop ro.build.version.release"
-     rish -c "settings get global airplane_mode_on"
-     ```
+  ```bash
+  # Check Shizuku+ Binder status, flavor, UID, and enabled scopes
+  agy-plus status --json
+
+  # Privileged shell / detached background process (requires BypassSandbox=true)
+  agy-plus exec "ls -la /storage/emulated/0/Android/data"
+  rish -c "pm list packages -3"
+
+  # Plus AIDLs (when scope enabled + Shizuku+ Enhanced API active)
+  agy-plus storage ls /storage/emulated/0/Android/data
+  agy-plus pkg install /storage/emulated/0/.../app.apk
+  agy-plus ai hierarchy
+  agy-plus inspect logcat com.example.app 100
+  ```
 
 ---
 

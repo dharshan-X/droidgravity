@@ -46,6 +46,7 @@ public final class EngineConfigJson {
             o.put("tmpDir", appContext.getCacheDir().getAbsolutePath());
             o.put("appDataDir", runtime.getAppDataDir().getAbsolutePath());
             o.put("shizukuAvailable", shizuku.isAvailable());
+            o.put("shizuku", shizuku.getStatusJson());
             o.put("theme", theme.getTheme());
             return o.toString();
         } catch (Exception e) {

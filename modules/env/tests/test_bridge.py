@@ -60,6 +60,50 @@ class TestBridge(unittest.TestCase):
         self.assertTrue(callable(commands.ssh_remote_ls))
         self.assertTrue(callable(commands.ssh_remote_sync))
         self.assertTrue(callable(commands.ssh_remote_push))
+        self.assertTrue(callable(commands.shizuku_status))
+        self.assertTrue(callable(commands.shizuku_exec))
+        self.assertTrue(callable(commands.plus_call))
+
+    def test_08_gateway_token_header_injected(self):
+        import tempfile, threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                seen["tok"] = self.headers.get("X-Agy-Gateway-Token", "")
+                raw = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, ".config", "agy")
+            os.makedirs(cfg, exist_ok=True)
+            with open(os.path.join(cfg, "gateway.token"), "w", encoding="utf-8") as f:
+                f.write("tok-xyz\n")
+            srv = HTTPServer(("127.0.0.1", 0), Handler)
+            t = threading.Thread(target=srv.handle_request, daemon=True)
+            t.start()
+            prev_home = os.environ.get("HOME")
+            os.environ["HOME"] = tmp
+            try:
+                res = client.send_command("plus_storage", {"action": "ls"}, gateway_url=f"http://127.0.0.1:{srv.server_port}/gateway")
+                self.assertTrue(res.get("ok"))
+                self.assertEqual(seen.get("tok"), "tok-xyz")
+            finally:
+                if prev_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = prev_home
+                srv.server_close()
 
     def test_07_ssh_commands_fallback_packets(self):
         offline_url = "http://127.0.0.1:59998/gateway"

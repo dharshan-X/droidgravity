@@ -185,6 +185,55 @@ def cmd_ssh(args):
         sys.exit(1)
 
 
+def cmd_plus(args):
+    sub = args.action
+    if sub == "status":
+        res = commands.shizuku_status(probe=getattr(args, "probe", False))
+    elif sub == "logs":
+        res = commands.shizuku_logs()
+    elif sub == "permission":
+        res = commands.shizuku_permission(getattr(args, "target", None) or "request")
+    elif sub == "exec":
+        cmd_str = " ".join(args.rest).strip() if getattr(args, "rest", None) else ""
+        res = commands.shizuku_exec(cmd_str, detached=getattr(args, "detached", False))
+    elif sub == "call":
+        domain = args.domain or ""
+        act = args.op or ""
+        kv = {}
+        for item in getattr(args, "kv", None) or []:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if v.lower() in ("true", "false"):
+                    kv[k] = (v.lower() == "true")
+                elif v.isdigit():
+                    kv[k] = int(v)
+                else:
+                    kv[k] = v
+        res = commands.plus_call(domain, act, **kv)
+    else:
+        res = {"ok": False, "error": f"Unknown plus action: {sub}"}
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("ok"):
+        if sub == "status":
+            print(f"=== Shizuku+ Status ({res.get('serverFlavor', 'unknown')}) ===")
+            print(f"  Binder Alive:  {res.get('binderAlive')} (transport={res.get('transport')})")
+            print(f"  Granted:       {res.get('permissionGranted')}")
+            print(f"  Enhanced API:  {res.get('enhancedApi')}")
+            print(f"  UID / API:     {res.get('serverUid')} / v{res.get('serverApiVersion')}")
+            print(f"  SELinux:       {res.get('seLinuxContext') or '-'}")
+            print(f"  Rish Fallback: {res.get('rishAvailable')}")
+        elif sub == "exec":
+            if res.get("stdout"):
+                print(res["stdout"])
+        else:
+            print(json.dumps(res, indent=2))
+    else:
+        print(f"[ERROR] plus {sub} failed: {res.get('error', 'unknown error')}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Antigravity System Gateway Controller")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
@@ -240,6 +289,18 @@ def main():
     )
     p_ssh.add_argument("value", nargs="?", default=None)
     p_ssh.set_defaults(func=cmd_ssh)
+
+    # plus (Shizuku+ API gateway interface)
+    p_plus = subparsers.add_parser("plus", help="Shizuku+ status, exec, and Plus API gateway dispatch")
+    p_plus.add_argument("action", choices=["status", "logs", "permission", "exec", "call"], default="status", nargs="?")
+    p_plus.add_argument("domain", nargs="?", default=None, help="Domain command for 'call' (e.g. plus_pkg, plus_ai)")
+    p_plus.add_argument("op", nargs="?", default=None, help="Operation/action for 'call'")
+    p_plus.add_argument("--probe", action="store_true", help="Live-probe rish fallback in status")
+    p_plus.add_argument("--detached", action="store_true", help="Run exec detached")
+    p_plus.add_argument("--target", help="Target option for permission (request|open_manager)")
+    p_plus.add_argument("--arg", dest="kv", action="append", help="key=value payload entry for 'call'")
+    p_plus.add_argument("rest", nargs=argparse.REMAINDER)
+    p_plus.set_defaults(func=cmd_plus)
 
     args = parser.parse_args()
     if hasattr(args, "func"):

@@ -79,3 +79,37 @@ def ssh_remote_push(local_path: str, host: Optional[str] = None, remote_path: Op
     if remote_path:
         payload["remotePath"] = remote_path
     return client.send_command("ssh_remote_push", payload)
+
+
+def shizuku_status(probe: bool = False) -> Dict[str, Any]:
+    return client.send_command("shizuku_status", {"probe": bool(probe)}, timeout=10.0)
+
+
+def shizuku_permission(action: str = "request") -> Dict[str, Any]:
+    return client.send_command("shizuku_permission", {"action": action}, timeout=10.0)
+
+
+def shizuku_config(scopes: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {}
+    if scopes is not None:
+        payload["scopes"] = scopes
+    return client.send_command("shizuku_config", payload, timeout=10.0)
+
+
+def shizuku_logs() -> Dict[str, Any]:
+    return client.send_command("shizuku_logs", {}, timeout=10.0)
+
+
+def shizuku_exec(cmd: str, detached: bool = False, timeout_ms: int = 30000) -> Dict[str, Any]:
+    timeout_sec = max(5.0, (timeout_ms / 1000.0) + 5.0)
+    return client.send_command(
+        "shizuku_exec",
+        {"cmd": cmd, "detached": bool(detached), "timeout_ms": int(timeout_ms)},
+        timeout=timeout_sec,
+    )
+
+
+def plus_call(domain_cmd: str, action: str, timeout: float = 30.0, **kwargs: Any) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {"action": action}
+    payload.update(kwargs)
+    return client.send_command(domain_cmd, payload, timeout=timeout)

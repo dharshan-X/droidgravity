@@ -138,6 +138,9 @@ def patch_main(file_path):
     content, ssh_changed = patch_ssh_host_toggle(content)
     changed = changed or ssh_changed
 
+    content, shz_changed = patch_shizuku_plus_settings_row(content)
+    changed = changed or shz_changed
+
     content, ssh_chooser_changed = patch_ssh_project_choosers(content)
     changed = changed or ssh_chooser_changed
 
@@ -539,6 +542,56 @@ def patch_ssh_host_toggle(content):
     replacement = f'{anchor_m.group(0)},{react_id}.createElement({ssh_comp_expr},null)'
     content = content.replace(anchor_m.group(0), replacement, 1)
     print(f"[web-patch] Injected SSH Host (sshd) toggle into main.js (item={item_comp}, switch={switch_comp})")
+    return content, True
+
+
+def patch_shizuku_plus_settings_row(content):
+    if "Shizuku+ API Integration" in content or "__agShizukuSettingsRow" in content:
+        print("[web-patch] Shizuku+ API Integration row already present in main.js")
+        return content, False
+
+    row_pat = re.compile(
+        r'([A-Za-z0-9_$]+)\.createElement\(([A-Za-z0-9_$]+),\{label:"(?:Halloween Theme|Desktop Mode)",description:"[^"]+",rightElement:\1\.createElement\(([A-Za-z0-9_$]+),\{checked:[^}]+\}\)\}\)'
+    )
+    anchor_m = None
+    for needle in ('label:"Desktop Mode"', 'label:"Halloween Theme"'):
+        idx = content.find(needle)
+        if idx != -1:
+            w_start = max(0, idx - 120)
+            w_end = min(len(content), idx + 450)
+            m = row_pat.search(content[w_start:w_end])
+            if m:
+                anchor_m = m
+                break
+
+    if not anchor_m:
+        print("[web-patch] Shizuku+ Settings row anchor not matched in main.js", file=sys.stderr)
+        return content, False
+
+    react_id = anchor_m.group(1)
+    item_comp = anchor_m.group(2)
+
+    shz_comp_expr = (
+        f'(window.__agShizukuSettingsRow||(window.__agShizukuSettingsRow=function(){{'
+        f'function rd(){{try{{return window.__agShizukuPlus&&typeof window.__agShizukuPlus.getStatus==="function"?window.__agShizukuPlus.getStatus():null}}catch(_){{return null}}}}'
+        f'var _s=(0,{react_id}.useState)(rd),st=_s[0],setSt=_s[1];'
+        f'(0,{react_id}.useEffect)(function(){{'
+        f'var onUp=function(ev){{setSt(ev&&ev.detail?ev.detail:rd())}};'
+        f'window.addEventListener("ag-shizuku-status-updated",onUp);'
+        f'return function(){{window.removeEventListener("ag-shizuku-status-updated",onUp)}}'
+        f'}},[]);'
+        f'var desc=window.__agShizukuPlus&&typeof window.__agShizukuPlus.formatSummary==="function"'
+        f'?window.__agShizukuPlus.formatSummary(st)'
+        f':"Manage Shizuku+ Binder permissions, Plus API scopes, and diagnostics";'
+        f'return {react_id}.createElement({item_comp},{{label:"Shizuku+ API Integration",description:desc,'
+        f'rightElement:{react_id}.createElement("button",{{type:"button",style:{{padding:"5px 11px",borderRadius:"8px",border:"1px solid var(--border,rgba(255,255,255,.18))",background:"var(--secondary,rgba(255,255,255,.08))",color:"inherit",fontSize:"12px",fontWeight:"500",cursor:"pointer"}},'
+        f'onClick:function(){{try{{window.__agShizukuPlus&&window.__agShizukuPlus.openModal()}}catch(_){{}}}}}},"Configure")}})'
+        f'}}))'
+    )
+
+    replacement = f'{anchor_m.group(0)},{react_id}.createElement({shz_comp_expr},null)'
+    content = content.replace(anchor_m.group(0), replacement, 1)
+    print(f"[web-patch] Injected Shizuku+ API Integration row into main.js (item={item_comp})")
     return content, True
 
 

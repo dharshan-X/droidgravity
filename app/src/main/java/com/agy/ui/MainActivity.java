@@ -239,6 +239,16 @@ public class MainActivity extends Activity
         } else {
             DesktopModePrefs.setDesktopMode(this, enabled);
         }
+        if (com.agy.shell.ShizukuPlusPrefs.isScopeEnabled(this, com.agy.shell.ShizukuPlusPrefs.SCOPE_DEVICE_WINDOW)
+                && com.agy.shell.ShizukuPlusManager.getInstance(this).isEnhancedApiSupported()) {
+            final String pkg = getPackageName();
+            new Thread(() -> {
+                try {
+                    rikka.shizuku.ShizukuPlusAPI.WindowManager.forceResizable(pkg, enabled);
+                } catch (Throwable ignored) {
+                }
+            }, "AgyDesktopWm").start();
+        }
     }
 
     @Override

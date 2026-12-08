@@ -41,6 +41,8 @@ grep -Fq 'halloween-theme' "$TMP/web/generated/patches/theme_sync.js" || { echo 
 grep -Fq 'ag-halloween-fx' "$TMP/web/generated/patches/theme_sync.js" || { echo "missing ag-halloween-fx visuals" >&2; exit 1; }
 grep -Fq 'data-ag-halloween' "$TMP/web/generated/boot/theme-bootstrap.js" || { echo "missing data-ag-halloween bootstrap" >&2; exit 1; }
 grep -Fq 'window.sshRemote' "$TMP/web/generated/patches/ssh_remote.js" || { echo "missing window.sshRemote bundle" >&2; exit 1; }
+grep -Fq 'window.__agShizukuPlus' "$TMP/web/generated/patches/shizuku_plus.js" || { echo "missing window.__agShizukuPlus bundle" >&2; exit 1; }
+grep -Fq '__agShizukuSettingsRow' "$TMP/web/generated/main.js" || { echo "missing __agShizukuSettingsRow anchor injection" >&2; exit 1; }
 grep -Fq '__agEffortSliderComp' "$TMP/web/generated/patches/effort_context.js" || { echo "missing __agEffortSliderComp bundle" >&2; exit 1; }
 grep -Fq '__agContextRingComp' "$TMP/web/generated/patches/effort_context.js" || { echo "missing __agContextRingComp bundle" >&2; exit 1; }
 grep -Fq '__agContextHeatMapComp' "$TMP/web/generated/patches/effort_context.js" || { echo "missing __agContextHeatMapComp bundle" >&2; exit 1; }

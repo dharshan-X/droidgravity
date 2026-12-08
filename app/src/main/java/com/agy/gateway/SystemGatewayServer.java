@@ -34,7 +34,8 @@ public final class SystemGatewayServer {
     private int port;
     private final GatewayDispatcher dispatcher;
     private final LogRingBuffer logBuffer;
-    private final ExecutorService executor = Executors.newFixedThreadPool(4);
+    private final GatewayTokenManager tokenManager;
+    private final ExecutorService executor = Executors.newFixedThreadPool(8);
 
     private volatile boolean running = false;
     private ServerSocket serverSocket;
@@ -48,7 +49,9 @@ public final class SystemGatewayServer {
         this.context = context;
         this.port = port;
         this.logBuffer = logBuffer;
-        this.dispatcher = new GatewayDispatcher(context, logBuffer);
+        this.tokenManager = GatewayTokenManager.getInstance(context);
+        com.agy.shell.ShizukuPlusManager.getInstance(context);
+        this.dispatcher = new GatewayDispatcher(context, logBuffer, this.tokenManager);
     }
 
     public synchronized void start() {
@@ -123,10 +126,18 @@ public final class SystemGatewayServer {
             String path = parts[1];
 
             int contentLength = 0;
+            String authToken = "";
             String line;
             while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
-                if (line.toLowerCase().startsWith("content-length:")) {
-                    contentLength = Integer.parseInt(line.substring(15).trim());
+                int colon = line.indexOf(':');
+                if (colon > 0) {
+                    String hName = line.substring(0, colon).trim();
+                    String hVal = line.substring(colon + 1).trim();
+                    if ("content-length".equalsIgnoreCase(hName)) {
+                        contentLength = Integer.parseInt(hVal);
+                    } else if (GatewayTokenManager.HEADER_TOKEN.equalsIgnoreCase(hName)) {
+                        authToken = hVal;
+                    }
                 }
             }
 
@@ -142,6 +153,8 @@ public final class SystemGatewayServer {
                 responseJson.put("ok", true);
                 responseJson.put("status", "online");
                 responseJson.put("port", port);
+            } else if (path.startsWith("/gateway/shizuku")) {
+                responseJson = com.agy.shell.ShizukuPlusManager.getInstance(context).getStatusJson(false);
             } else if (path.startsWith("/gateway/logs")) {
                 responseJson.put("ok", true);
                 responseJson.put("logs", LogRingBuffer.toJsonArray(logBuffer.getRecent(50)));
@@ -173,7 +186,7 @@ public final class SystemGatewayServer {
                 JSONObject req = !bodyStr.isEmpty() ? new JSONObject(bodyStr) : new JSONObject();
                 String cmd = req.optString("command", "");
                 JSONObject payload = req.optJSONObject("payload");
-                responseJson = dispatcher.dispatch(cmd, payload);
+                responseJson = dispatcher.dispatch(cmd, payload, authToken);
             } else {
                 responseJson.put("ok", false);
                 responseJson.put("error", "not found");
